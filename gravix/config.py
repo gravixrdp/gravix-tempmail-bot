@@ -8,6 +8,7 @@ from pathlib import Path
 
 BRAND = "GRAVIX"
 OWNER_ID = 5610858626
+ADMIN_USERNAME = "Dravonn"
 
 
 class ConfigError(RuntimeError):
@@ -19,10 +20,12 @@ class ProviderSpec:
     key: str
     base_url: str
     label: str
+    kind: str = "mailtm"
 
 
 PROVIDER_CATALOG: dict[str, ProviderSpec] = {
     "mail.tm": ProviderSpec("mail.tm", "https://api.mail.tm", "Mail.TM"),
+    "maildrop.cc": ProviderSpec("maildrop.cc", "https://api.maildrop.cc", "Maildrop", kind="maildrop"),
     "mail.gw": ProviderSpec("mail.gw", "https://api.mail.gw", "Mail.GW"),
 }
 
@@ -38,6 +41,8 @@ class Settings:
     notify_interval: int
     throttle_seconds: float
     custom_emoji: dict[str, int]
+    referral_bonus: int = 1
+    admin_username: str = ADMIN_USERNAME
 
     def is_admin(self, tg_id: int | None) -> bool:
         return tg_id is not None and tg_id in self.admin_ids
@@ -79,7 +84,7 @@ def _admin_ids(env: Mapping[str, str]) -> frozenset[int]:
 
 
 def _providers(env: Mapping[str, str]) -> tuple[ProviderSpec, ...]:
-    raw = (env.get("PROVIDERS") or "mail.tm,mail.gw").strip()
+    raw = (env.get("PROVIDERS") or "mail.tm,maildrop.cc,mail.gw").strip()
     keys = [part.strip() for part in raw.split(",") if part.strip()]
     specs: list[ProviderSpec] = []
     for key in keys:
@@ -117,7 +122,7 @@ def _custom_emoji(env: Mapping[str, str]) -> dict[str, int]:
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     source: Mapping[str, str] = os.environ if env is None else env
     token = (source.get("BOT_TOKEN") or "").strip()
-    free = _int(source, "FREE_MAILBOX_LIMIT", 3)
+    free = _int(source, "FREE_MAILBOX_LIMIT", 1)
     premium = _int(source, "PREMIUM_MAILBOX_LIMIT", 25)
     if free < 1 or premium < free:
         raise ConfigError("Limits must be positive and PREMIUM_MAILBOX_LIMIT >= FREE_MAILBOX_LIMIT")
@@ -135,6 +140,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         notify_interval=interval,
         throttle_seconds=_float(source, "THROTTLE_SECONDS", 0.8),
         custom_emoji=_custom_emoji(source),
+        referral_bonus=max(0, _int(source, "REFERRAL_BONUS", 1)),
+        admin_username=(source.get("ADMIN_USERNAME") or ADMIN_USERNAME).strip().lstrip("@") or ADMIN_USERNAME,
     )
 
 

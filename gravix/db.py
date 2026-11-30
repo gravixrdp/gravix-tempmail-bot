@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS users (
     ban_reason      TEXT,
     notify          INTEGER NOT NULL DEFAULT 1,
     inboxes_created INTEGER NOT NULL DEFAULT 0,
+    referred_by     INTEGER,
+    referral_bonus  INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL,
     last_seen       TEXT NOT NULL
 );
@@ -111,7 +113,19 @@ class Database:
 
     async def migrate(self) -> None:
         await self.conn.executescript(SCHEMA)
+        await self._ensure_user_columns()
         await self.conn.commit()
+
+    async def _ensure_user_columns(self) -> None:
+        """``CREATE TABLE IF NOT EXISTS`` never adds columns to a live database."""
+        cur = await self.conn.execute("PRAGMA table_info(users)")
+        existing = {row["name"] for row in await cur.fetchall()}
+        for name, ddl in (
+            ("referred_by", "INTEGER"),
+            ("referral_bonus", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in existing:
+                await self.conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -165,6 +179,39 @@ class Database:
             "UPDATE users SET inboxes_created = inboxes_created + 1 WHERE tg_id = ?", (tg_id,)
         )
         await self.conn.commit()
+
+    # referrals -------------------------------------------------------------
+    async def attach_referrer(self, tg_id: int, referrer_id: int, *, window_seconds: int = 600) -> bool:
+        """Credits a referrer only for a freshly created account, and only once."""
+        horizon = (
+            dt.datetime.now(dt.UTC) - dt.timedelta(seconds=window_seconds)
+        ).isoformat(timespec="seconds")
+        cur = await self.conn.execute(
+            """
+            UPDATE users SET referred_by = ?
+            WHERE tg_id = ? AND referred_by IS NULL AND tg_id <> ? AND created_at >= ?
+            """,
+            (referrer_id, tg_id, referrer_id, horizon),
+        )
+        await self.conn.commit()
+        return bool(cur.rowcount)
+
+    async def grant_referral_bonus(self, referrer_id: int, amount: int = 1) -> None:
+        await self.conn.execute(
+            "UPDATE users SET referral_bonus = referral_bonus + ? WHERE tg_id = ?",
+            (amount, referrer_id),
+        )
+        await self.conn.commit()
+
+    async def referral_stats(self, tg_id: int) -> tuple[int, int]:
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS n FROM users WHERE referred_by = ?", (tg_id,)
+        )
+        row = await cur.fetchone()
+        invited = int(row["n"]) if row else 0
+        user = await self.get_user(tg_id)
+        bonus = int(user["referral_bonus"] or 0) if user else 0
+        return invited, bonus
 
     async def all_user_ids(self, include_banned: bool = False) -> list[int]:
         sql = "SELECT tg_id FROM users" + ("" if include_banned else " WHERE is_banned = 0")

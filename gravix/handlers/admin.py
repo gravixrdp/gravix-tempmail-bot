@@ -14,6 +14,7 @@ from .. import texts
 from ..config import Settings
 from ..db import Database
 from ..keyboards import AdminCB
+from ..services import mailbox_limit
 from ..states import AdminFlow
 from . import common
 
@@ -25,10 +26,11 @@ async def _maintenance_on(db: Database) -> bool:
     return await db.get_setting("maintenance", "off") == "on"
 
 
-async def _console(db: Database) -> tuple[str, InlineKeyboardMarkup]:
-    return texts.admin_home(await db.stats(), await _maintenance_on(db)), kbd.admin_menu(
-        await _maintenance_on(db)
-    )
+async def console(db: Database, admin_username: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    maintenance = await _maintenance_on(db)
+    return texts.admin_home(
+        await db.stats(), maintenance, admin_username
+    ), kbd.admin_menu(maintenance)
 
 
 async def _user_card(db: Database, settings: Settings, tg_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
@@ -36,7 +38,7 @@ async def _user_card(db: Database, settings: Settings, tg_id: int) -> tuple[str,
     if user is None:
         return None
     boxes = await db.mailbox_count(tg_id)
-    limit = settings.premium_limit if user["is_premium"] else settings.free_limit
+    limit = mailbox_limit(user, settings)
     return texts.admin_user(user, boxes, limit), kbd.admin_user_kb(user)
 
 
@@ -49,7 +51,7 @@ async def admin_command(message: Message, db: Database, settings: Settings) -> N
     if not _allowed(settings, message.from_user.id):
         await message.answer("That command belongs to the admin.")
         return
-    text, markup = await _console(db)
+    text, markup = await console(db, settings.admin_username)
     await message.answer(text, reply_markup=markup)
 
 
@@ -60,7 +62,7 @@ async def admin_home(call: CallbackQuery, db: Database, settings: Settings, stat
         return
     await state.clear()
     await call.answer()
-    text, markup = await _console(db)
+    text, markup = await console(db, settings.admin_username)
     await common.edit(call, text, markup)
 
 
@@ -150,7 +152,7 @@ async def toggle_maintenance(call: CallbackQuery, db: Database, settings: Settin
     await db.set_setting("maintenance", "off" if current else "on")
     await db.log_event("maintenance", "off" if current else "on", call.from_user.id)
     await call.answer("Back online" if current else "Maintenance on")
-    text, markup = await _console(db)
+    text, markup = await console(db, settings.admin_username)
     await common.edit(call, text, markup)
 
 

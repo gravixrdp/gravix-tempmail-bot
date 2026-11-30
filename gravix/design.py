@@ -38,6 +38,7 @@ GLYPHS: dict[str, str] = {
     "plus": "+",
     "bullet": "▸",
     "pen": "✎",
+    "gift": "❖",
 }
 
 # --- weight / spacing tokens ---------------------------------------------

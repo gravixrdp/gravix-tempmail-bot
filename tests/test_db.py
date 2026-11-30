@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from gravix.db import Database
 from tests.fakes import ADMIN_ID
 
 
@@ -125,3 +126,54 @@ async def test_poll_only_returns_muted_free_boxes_when_notify_enabled(db):
     assert [row["id"] for row in rows] == [notify_box["id"]]
     await db.set_mailbox_notify(muted["id"], True)
     assert len(await db.poll_mailboxes(10)) == 2
+
+
+@pytest.mark.asyncio
+async def test_referrals_credit_once_and_block_self_invites(db):
+    await db.touch_user(900, "ref", "Ref")
+    await db.touch_user(901, "new", "New")
+    assert await db.attach_referrer(901, 900) is True
+    assert await db.attach_referrer(901, 900) is False
+    assert await db.attach_referrer(900, 900) is False
+    await db.grant_referral_bonus(900, 2)
+    invited, bonus = await db.referral_stats(900)
+    assert (invited, bonus) == (1, 2)
+    assert (await db.get_user(901))["referred_by"] == 900
+
+
+@pytest.mark.asyncio
+async def test_referrals_ignore_accounts_older_than_the_window(db):
+    await db.touch_user(902, "old", "Old")
+    await db.conn.execute(
+        "UPDATE users SET created_at = ? WHERE tg_id = 902", ("2020-01-01T00:00:00+00:00",)
+    )
+    await db.conn.commit()
+    await db.touch_user(903, "ref", "Ref")
+    assert await db.attach_referrer(902, 903) is False
+    assert (await db.get_user(902))["referred_by"] is None
+
+
+@pytest.mark.asyncio
+async def test_migrate_adds_referral_columns_to_an_old_database(tmp_path):
+    old = Database(tmp_path / "old.sqlite3")
+    await old.connect()
+    await old.conn.executescript(
+        """
+        CREATE TABLE users (
+            tg_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            is_premium INTEGER NOT NULL DEFAULT 0,
+            is_banned INTEGER NOT NULL DEFAULT 0,
+            notify INTEGER NOT NULL DEFAULT 1,
+            inboxes_created INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            last_seen TEXT NOT NULL
+        );
+        """
+    )
+    await old.migrate()
+    cur = await old.conn.execute("PRAGMA table_info(users)")
+    columns = {row["name"] for row in await cur.fetchall()}
+    assert {"referred_by", "referral_bonus"} <= columns
+    await old.close()

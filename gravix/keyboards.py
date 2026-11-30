@@ -2,9 +2,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import quote
 
 from aiogram.filters.callback_data import CallbackData
-from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    CopyTextButton,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import design as d
@@ -33,31 +40,62 @@ def _copy_btn(text: str, value: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, copy_text=CopyTextButton(text=value))
 
 
-def main_menu(*, is_admin: bool, has_boxes: bool) -> InlineKeyboardMarkup:
-    kb = InlineKeyboardBuilder()
-    kb.row(_btn(f"{d.plain('plus')}  Create inbox", MenuCB(view="create")))
-    kb.row(
-        _btn(f"{d.plain('pen')}  Custom name", MenuCB(view="custom")),
-        _btn(f"{d.plain('inbox')}  My inboxes", MenuCB(view="list")),
-    )
-    kb.row(
-        _btn(f"{d.plain('settings')}  Settings", MenuCB(view="settings")),
-        _btn(f"{d.plain('premium')}  Premium", MenuCB(view="premium")),
-    )
-    kb.row(_btn("?  Help", MenuCB(view="help")))
+# --- persistent dock ------------------------------------------------------
+# Every screen keeps its actions inline, but navigation never moves: it lives
+# in one reply keyboard pinned under the message box, in this exact order.
+NAV_HOME = f"{d.plain('brand')}  Home"
+NAV_NEW = f"{d.plain('plus')}  New inbox"
+NAV_INBOXES = f"{d.plain('inbox')}  Inboxes"
+NAV_SETTINGS = f"{d.plain('settings')}  Settings"
+NAV_PREMIUM = f"{d.plain('premium')}  Premium"
+NAV_REFER = f"{d.plain('gift')}  Refer"
+NAV_HELP = "?  Help"
+NAV_ADMIN = f"{d.plain('admin')}  Admin"
+
+NAV_LABELS = (
+    NAV_HOME,
+    NAV_NEW,
+    NAV_INBOXES,
+    NAV_SETTINGS,
+    NAV_PREMIUM,
+    NAV_REFER,
+    NAV_HELP,
+    NAV_ADMIN,
+)
+
+DOCK_ROWS: tuple[tuple[str, ...], ...] = (
+    (NAV_HOME, NAV_NEW),
+    (NAV_INBOXES, NAV_SETTINGS),
+    (NAV_PREMIUM, NAV_REFER),
+    (NAV_HELP,),
+)
+
+
+def dock_kb(is_admin: bool) -> ReplyKeyboardMarkup:
+    rows = [list(row) for row in DOCK_ROWS]
     if is_admin:
-        kb.row(_btn(f"{d.plain('admin')}  Admin console", AdminCB(action="home")))
+        rows.append([NAV_ADMIN])
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="GRAVIX Mail",
+    )
+
+
+def new_inbox_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        _btn(f"{d.plain('plus')}  Random address", MenuCB(view="create")),
+        _btn(f"{d.plain('pen')}  Custom name", MenuCB(view="custom")),
+    )
     return kb.as_markup()
 
 
 def created_actions(box: dict[str, Any]) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(_copy_btn(f"{d.plain('copy')}  Copy address", box["address"]))
-    kb.row(
-        _btn(f"{d.plain('inbox')}  Open inbox", BoxCB(action="inbox", box_id=box["id"])),
-        _btn(f"{d.plain('plus')}  Another", MenuCB(view="create")),
-    )
-    kb.row(_btn(f"{d.plain('back')}  Home", MenuCB(view="home")))
+    kb.row(_btn(f"{d.plain('inbox')}  Open inbox", BoxCB(action="inbox", box_id=box["id"])))
     return kb.as_markup()
 
 
@@ -74,7 +112,6 @@ def mailbox_actions(box: dict[str, Any], unread: int) -> InlineKeyboardMarkup:
         _btn(f"{d.plain('live') if box['notify'] else d.plain('idle')}  {notify_text}", BoxCB(action="notify", box_id=box["id"])),
         _btn(f"{d.plain('trash')}  Delete", BoxCB(action="delete_ask", box_id=box["id"])),
     )
-    kb.row(_btn(f"{d.plain('back')}  My inboxes", MenuCB(view="list")))
     return kb.as_markup()
 
 
@@ -82,10 +119,6 @@ def box_list_kb(boxes: Sequence[dict[str, Any]]) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for box in boxes[:8]:
         kb.row(_btn(f"{d.plain('inbox')}  {box['address'][:34]}", BoxCB(action="open", box_id=box["id"])))
-    kb.row(
-        _btn(f"{d.plain('plus')}  New inbox", MenuCB(view="create")),
-        _btn(f"{d.plain('back')}  Home", MenuCB(view="home")),
-    )
     return kb.as_markup()
 
 
@@ -143,7 +176,6 @@ def domains_kb(domains: Sequence[str]) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for name in domains[:6]:
         kb.row(_btn(f"{d.plain('bolt')}  {name}", BoxCB(action="pick_domain", arg=name)))
-    kb.row(_btn(f"{d.plain('back')}  Home", MenuCB(view="home")))
     return kb.as_markup()
 
 
@@ -153,26 +185,37 @@ def settings_kb(user: dict[str, Any]) -> InlineKeyboardMarkup:
         kb.row(_btn(f"{d.plain('live')}  Alerts: on → turn off", MenuCB(view="toggle_notify")))
     else:
         kb.row(_btn(f"{d.plain('idle')}  Alerts: off → turn on", MenuCB(view="toggle_notify")))
-    kb.row(
-        _btn(f"{d.plain('inbox')}  My inboxes", MenuCB(view="list")),
-        _btn(f"{d.plain('premium')}  Premium", MenuCB(view="premium")),
-    )
-    kb.row(_btn(f"{d.plain('back')}  Home", MenuCB(view="home")))
-    return kb.as_markup()
-
-
-def back_home() -> InlineKeyboardMarkup:
-    kb = InlineKeyboardBuilder()
-    kb.row(_btn(f"{d.plain('back')}  Home", MenuCB(view="home")))
     return kb.as_markup()
 
 
 def retry_create() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    kb.row(_btn(f"{d.plain('refresh')}  Try again", MenuCB(view="create")))
+    return kb.as_markup()
+
+
+SHARE_TEXT = "GRAVIX Mail — a real disposable inbox inside Telegram. Free, no sign-up."
+
+
+def refer_kb(link: str) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(_copy_btn(f"{d.plain('copy')}  Copy invite link", link))
     kb.row(
-        _btn(f"{d.plain('refresh')}  Try again", MenuCB(view="create")),
-        _btn(f"{d.plain('back')}  Home", MenuCB(view="home")),
+        InlineKeyboardButton(
+            text=f"{d.plain('open')}  Share with a friend",
+            url=f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(SHARE_TEXT, safe='')}",
+        )
     )
+    return kb.as_markup()
+
+
+def limit_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        _btn(f"{d.plain('inbox')}  My inboxes", MenuCB(view="inboxes")),
+        _btn(f"{d.plain('gift')}  Refer & earn", MenuCB(view="refer")),
+    )
+    kb.row(_btn(f"{d.plain('premium')}  Premium", MenuCB(view="premium")))
     return kb.as_markup()
 
 
@@ -196,10 +239,7 @@ def admin_menu(maintenance: bool) -> InlineKeyboardMarkup:
         _btn(f"{d.plain('clock')}  Maintenance: {'on' if maintenance else 'off'}", AdminCB(action="maintenance")),
         _btn(f"{d.plain('stats')}  Events", AdminCB(action="events")),
     )
-    kb.row(
-        _btn(f"{d.plain('brand')}  Design gallery", AdminCB(action="design")),
-        _btn(f"{d.plain('back')}  Exit", MenuCB(view="home")),
-    )
+    kb.row(_btn(f"{d.plain('brand')}  Design gallery", AdminCB(action="design")))
     return kb.as_markup()
 
 

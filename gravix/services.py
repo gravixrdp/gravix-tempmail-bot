@@ -53,6 +53,12 @@ def validate_local(value: str) -> bool:
     return not any(token in value for token in ("..", "--", "._", "_.", "-.", ".-"))
 
 
+def mailbox_limit(user: dict[str, Any], settings: Settings) -> int:
+    """Plan size plus the slots earned from referrals."""
+    base = settings.premium_limit if user["is_premium"] else settings.free_limit
+    return base + int(user.get("referral_bonus") or 0)
+
+
 def _from_provider(exc: ProviderError) -> MailboxError:
     code = exc.code if exc.code in {"unavailable", "rate_limit", "conflict", "auth", "invalid"} else "unavailable"
     return MailboxError(code, str(exc))
@@ -76,7 +82,7 @@ class MailboxService:
             raise _from_provider(exc) from exc
 
     def limit_for(self, user: dict[str, Any]) -> int:
-        return self.settings.premium_limit if user["is_premium"] else self.settings.free_limit
+        return mailbox_limit(user, self.settings)
 
     async def create(
         self,

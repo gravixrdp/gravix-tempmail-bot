@@ -4,8 +4,17 @@ import httpx
 import pytest
 
 from gravix.config import ProviderSpec
-from gravix.providers import MailClient, ProviderError, ProviderPool, parse_detail, parse_summary
-from tests.fakes import ADMIN_ID, FakeMailApi
+from gravix.providers import (
+    MailClient,
+    MaildropClient,
+    ProviderError,
+    ProviderPool,
+    parse_detail,
+    parse_summary,
+)
+from tests.fakes import ADMIN_ID, FakeMailApi, FakeMaildrop
+
+MAILDROP_SPEC = ProviderSpec("maildrop.cc", "https://api.maildrop.cc", "Maildrop", kind="maildrop")
 
 
 def test_parse_summary_handles_missing_fields():
@@ -163,3 +172,58 @@ async def test_domains_accepts_a_bare_list_payload():
 
 def test_admin_fixture_id_is_a_constant():
     assert ADMIN_ID == 5610858626
+
+
+@pytest.mark.asyncio
+async def test_maildrop_round_trip():
+    api = FakeMaildrop()
+    client = MaildropClient(MAILDROP_SPEC, transport=api.transport(), min_interval=0)
+    assert await client.domains() == ["maildrop.cc"]
+    token = await client.login("quiet.harbor472@maildrop.cc", "unused")
+    assert token == "md:quiet.harbor472"
+    api.deliver("quiet.harbor472", subject="Your code", body="734921")
+    summaries = await client.messages(token)
+    assert [summary.subject for summary in summaries] == ["Your code"]
+    assert summaries[0].sender == "signup@example.com"
+    assert summaries[0].sender_name == "Example Team"
+    assert summaries[0].received_at.startswith("2026-11-29T10:15:00")
+    detail = await client.message(token, summaries[0].id)
+    assert "734921" in detail.text
+    assert detail.html == ("<p>734921</p>",)
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_maildrop_maps_rate_limit_and_auth():
+    api = FakeMaildrop()
+    api.fail_with = 429
+    client = MaildropClient(
+        MAILDROP_SPEC, transport=api.transport(), min_interval=0, rate_limit_wait=0
+    )
+    with pytest.raises(ProviderError) as caught:
+        await client.messages("md:probe")
+    assert caught.value.code == "rate_limit"
+    assert caught.value.retryable is True
+    with pytest.raises(ProviderError) as stale:
+        await client.messages("tok-from-mailtm")
+    assert stale.value.code == "auth"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_pool_fails_over_to_maildrop():
+    primary = FakeMailApi()
+    primary.fail_with = 503
+    maildrop = FakeMaildrop()
+    pool = ProviderPool(
+        (
+            ProviderSpec("mail.tm", "https://api.mail.tm", "Mail.TM"),
+            MAILDROP_SPEC,
+        ),
+        transports={"mail.tm": primary.transport(), "maildrop.cc": maildrop.transport()},
+        min_interval=0,
+    )
+    client, domains = await pool.pick()
+    assert client.spec.kind == "maildrop"
+    assert domains == ["maildrop.cc"]
+    await pool.close()

@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, LinkPreviewOptions
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    ReplyKeyboardMarkup,
+)
 
 from ..config import Settings
 from ..db import Database
@@ -45,7 +50,7 @@ async def home_text(db: Database, service: MailboxService, user: dict) -> str:
     return texts.home(view, boxes, unread)
 
 
-def menu(settings: Settings, tg_id: int, has_boxes: bool) -> InlineKeyboardMarkup:
+def dock(settings: Settings, tg_id: int) -> ReplyKeyboardMarkup:
     from .. import keyboards as kbd
 
-    return kbd.main_menu(is_admin=settings.is_admin(tg_id), has_boxes=has_boxes)
+    return kbd.dock_kb(is_admin=settings.is_admin(tg_id))

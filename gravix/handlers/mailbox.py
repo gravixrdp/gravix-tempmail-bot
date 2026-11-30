@@ -5,7 +5,7 @@ from contextlib import suppress
 
 from aiogram import F, Router
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 
 from .. import keyboards as kbd
 from .. import texts
@@ -19,6 +19,20 @@ from . import common
 
 router = Router(name="mailbox")
 PER_PAGE = 6
+
+
+def _error_kb(code: str) -> InlineKeyboardMarkup:
+    return kbd.limit_kb() if code == "limit" else kbd.retry_create()
+
+
+async def list_card(db: Database, tg_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    boxes = await db.mailboxes_for(tg_id)
+    if not boxes:
+        return texts.no_mailboxes(), kbd.new_inbox_kb()
+    unread_map = {}
+    for box in boxes:
+        unread_map[box["id"]] = await db.unread_count(box["id"])
+    return texts.box_list(boxes, unread_map), kbd.box_list_kb(boxes)
 
 
 async def _render_inbox(call: CallbackQuery, db: Database, box: dict, page: int) -> None:
@@ -50,7 +64,7 @@ async def create_random(call: CallbackQuery, service: MailboxService, db_user: d
     try:
         box = await service.create(user=db_user)
     except MailboxError as exc:
-        await common.edit(call, texts.error_text(exc.code), kbd.retry_create())
+        await common.edit(call, texts.error_text(exc.code), _error_kb(exc.code))
         return
     await common.edit(call, texts.created_text(box), kbd.created_actions(box))
 
@@ -60,7 +74,7 @@ async def new_command(message: Message, service: MailboxService, db_user: dict) 
     try:
         box = await service.create(user=db_user)
     except MailboxError as exc:
-        await message.answer(texts.error_text(exc.code), reply_markup=kbd.retry_create())
+        await message.answer(texts.error_text(exc.code), reply_markup=_error_kb(exc.code))
         return
     await message.answer(texts.created_text(box), reply_markup=kbd.created_actions(box))
 
@@ -69,20 +83,20 @@ async def new_command(message: Message, service: MailboxService, db_user: dict) 
 async def ask_custom(call: CallbackQuery, state) -> None:
     await call.answer()
     await state.set_state(InboxFlow.waiting_local)
-    await common.edit(call, texts.custom_prompt(), kbd.back_home())
+    await common.edit(call, texts.custom_prompt())
 
 
 @router.message(InboxFlow.waiting_local, F.text)
 async def take_custom_name(message: Message, state, service: MailboxService) -> None:
     local = normalise_local(message.text or "")
     if not validate_local(local):
-        await message.answer(texts.error_text("address"), reply_markup=kbd.back_home())
+        await message.answer(texts.error_text("address"))
         return
     try:
         domains = await service.domains()
     except MailboxError as exc:
         await state.clear()
-        await message.answer(texts.error_text(exc.code), reply_markup=kbd.retry_create())
+        await message.answer(texts.error_text(exc.code), reply_markup=_error_kb(exc.code))
         return
     await state.update_data(local=local)
     await state.set_state(InboxFlow.choosing_domain)
@@ -96,29 +110,23 @@ async def pick_domain(call: CallbackQuery, callback_data: BoxCB, state, service:
     local = data.get("local")
     if not local:
         await call.answer("Start again, please", show_alert=True)
-        await common.edit(call, texts.no_mailboxes(), kbd.back_home())
+        await common.edit(call, texts.no_mailboxes())
         return
     await call.answer("Creating your inbox")
     try:
         box = await service.create(user=db_user, local=local, domain=callback_data.arg)
     except MailboxError as exc:
-        await common.edit(call, texts.error_text(exc.code), kbd.retry_create())
+        await common.edit(call, texts.error_text(exc.code), _error_kb(exc.code))
         return
     await common.edit(call, texts.created_text(box), kbd.created_actions(box))
 
 
 # --- browsing ------------------------------------------------------------
 @router.callback_query(MenuCB.filter(F.view == "list"))
-async def list_boxes(call: CallbackQuery, db: Database, db_user: dict, settings: Settings) -> None:
+async def list_boxes(call: CallbackQuery, db: Database, db_user: dict) -> None:
     await call.answer()
-    boxes = await db.mailboxes_for(db_user["tg_id"])
-    if not boxes:
-        await common.edit(call, texts.no_mailboxes(), common.menu(settings, db_user["tg_id"], False))
-        return
-    unread_map = {}
-    for box in boxes:
-        unread_map[box["id"]] = await db.unread_count(box["id"])
-    await common.edit(call, texts.box_list(boxes, unread_map), kbd.box_list_kb(boxes))
+    text, markup = await list_card(db, db_user["tg_id"])
+    await common.edit(call, text, markup)
 
 
 @router.callback_query(BoxCB.filter(F.action == "open"))
@@ -260,16 +268,11 @@ async def ask_delete_box(call: CallbackQuery, callback_data: BoxCB, db: Database
 
 
 @router.callback_query(BoxCB.filter(F.action == "delete_yes"))
-async def delete_box(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService, settings: Settings) -> None:
+async def delete_box(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
         await call.answer("This inbox is gone", show_alert=True)
         return
     await call.answer("Deleting")
     await service.delete(box)
-    boxes = await db.mailboxes_for(call.from_user.id)
-    await common.edit(
-        call,
-        texts.deleted_text(box["address"]),
-        common.menu(settings, call.from_user.id, bool(boxes)),
-    )
+    await common.edit(call, texts.deleted_text(box["address"]))

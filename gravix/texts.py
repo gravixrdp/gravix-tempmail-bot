@@ -30,6 +30,7 @@ def welcome(first_name: str, free_limit: int, interval: int) -> str:
             d.bullet(f"{d.label('Leave')} — nothing to clean up"),
         )
     )
+    plan = "1 inbox" if free_limit == 1 else f"{free_limit} inboxes"
     return d.joined(
         (
             d.wordmark(BRAND_WORD),
@@ -39,7 +40,7 @@ def welcome(first_name: str, free_limit: int, interval: int) -> str:
             ),
             steps,
             d.rule(),
-            d.footer(f"{free_limit} inboxes free {d.SEP} checks every {interval}s {d.SEP} no sign-up"),
+            d.footer(f"{plan} free {d.SEP} checks every {interval}s {d.SEP} no sign-up"),
         )
     )
 
@@ -71,7 +72,11 @@ def home(user: dict[str, Any], boxes: Sequence[dict[str, Any]], unread: int) -> 
     return d.joined(blocks)
 
 
-def help_text(free_limit: int, premium_limit: int, interval: int) -> str:
+def help_text(
+    free_limit: int, premium_limit: int, interval: int, admin_username: str = ""
+) -> str:
+    contact = f"Need help? Message @{admin_username}." if admin_username else "Need help? Message the admin."
+    plan = "1 live inbox" if free_limit == 1 else f"{free_limit} live inboxes"
     return d.joined(
         (
             f"{d.glyph('mail')} {d.label('How GRAVIX works')}",
@@ -80,17 +85,18 @@ def help_text(free_limit: int, premium_limit: int, interval: int) -> str:
             d.bullet("Paste the address anywhere a mail is expected"),
             d.bullet(f"The bot checks every {interval}s and pings you on new mail"),
             d.bullet("Read, download attachments, then delete the inbox"),
+            d.bullet(f"{d.glyph('gift')} Invite friends from <b>Refer</b> and earn +1 inbox each"),
             d.rule(),
             d.quote(
-                f"Free plan: <b>{free_limit}</b> live inboxes. Premium: <b>{premium_limit}</b>. "
+                f"Free plan: <b>{plan}</b>. Premium: <b>{premium_limit}</b>. "
                 "Anyone holding an address can see its mail, so treat it as public."
             ),
-            d.footer("Need help? Message the admin."),
+            d.footer(contact),
         )
     )
 
 
-def premium_text(free_limit: int, premium_limit: int) -> str:
+def premium_text(free_limit: int, premium_limit: int, admin_username: str = "") -> str:
     rows = "\n".join(
         (
             d.kv("Live inboxes", f"{free_limit} → {premium_limit}"),
@@ -99,27 +105,70 @@ def premium_text(free_limit: int, premium_limit: int) -> str:
             d.kv("New mail alerts", "instant"),
         )
     )
+    ask = (
+        f"Message @{admin_username} to switch your account on — it is one tap on their side."
+        if admin_username
+        else "Ask the admin to switch your account on — it is one tap on their side."
+    )
     return d.joined(
         (
             f"{d.glyph('premium')} {d.label('GRAVIX Premium')}",
             d.rule(),
             rows,
-            d.quote("Ask the admin to switch your account on — it is one tap on their side."),
+            d.quote("Not ready to pay? Every friend you invite adds a free inbox slot."),
+            d.quote(ask),
         )
     )
 
 
 def settings_text(user: dict[str, Any]) -> str:
     alerts = "on" if user["notify"] else "off"
+    bonus = int(user.get("referral_bonus") or 0)
     return d.joined(
         (
             f"{d.glyph('settings')} {d.label('Settings')}",
             d.rule(),
             d.kv("New mail alerts", alerts),
             d.kv("Plan", "premium" if user["is_premium"] else "free"),
+            d.kv("Bonus inboxes", f"+{bonus}" if bonus else "none yet"),
             d.kv("Joined", format_time(user["created_at"])),
             d.rule(),
             d.footer("Alerts apply to every inbox unless you mute one."),
+        )
+    )
+
+
+def refer_text(
+    link: str, invited: int, bonus: int, bonus_per_referral: int, free_limit: int
+) -> str:
+    return d.joined(
+        (
+            f"{d.glyph('gift')} {d.label('Refer & Earn')}",
+            d.rule(),
+            f"Send your invite link to a friend. Every new account that joins with it "
+            f"adds <b>+{bonus_per_referral}</b> inbox{'s' if bonus_per_referral != 1 else ''} to your plan.",
+            d.mono(link),
+            d.stat_row(((invited, "friends joined"), (bonus, "bonus inboxes"))),
+            d.rule(),
+            d.quote(
+                "Free plan starts at "
+                + ("1 inbox" if free_limit == 1 else f"{free_limit} inboxes")
+                + " and bonus slots never expire."
+            ),
+            d.footer("One bonus per friend — only new accounts count."),
+        )
+    )
+
+
+def referral_credit(first_name: str, amount: int) -> str:
+    who = d.esc(first_name) if first_name else "Someone"
+    return d.joined(
+        (
+            f"{d.glyph('gift')} {d.label('New referral')}",
+            d.rule(),
+            f"<b>{who}</b> joined with your invite link.",
+            d.kv("Bonus", f"+{amount} inbox{'s' if amount != 1 else ''}"),
+            d.footer("Open New inbox to use the extra slot."),
         )
     )
 
@@ -170,6 +219,17 @@ def domain_prompt(domains: Sequence[str]) -> str:
             d.rule(),
             "\n".join(d.bullet(d.mono(name)) for name in domains),
             d.footer("Born from the fastest provider available right now."),
+        )
+    )
+
+
+def new_inbox_prompt() -> str:
+    return d.joined(
+        (
+            f"{d.glyph('plus')} {d.label('New inbox')}",
+            d.rule(),
+            "A random address is live in one tap. Pick your own name if you want one people can read.",
+            d.footer("Both stay in the same place in your list."),
         )
     )
 
@@ -296,7 +356,10 @@ def burst_alert(box: dict[str, Any], count: int) -> str:
 ERROR_COPY = {
     "unavailable": ("Providers are asleep", "The mail provider did not answer. Try again in a few seconds."),
     "rate_limit": ("Too many requests", "The provider is throttling us. Give it a moment, then retry."),
-    "limit": ("Inbox limit reached", "Delete an inbox you no longer need, or ask the admin for premium."),
+    "limit": (
+        "Inbox limit reached",
+        "Delete an inbox you no longer need, invite a friend for +1 slot, or ask the admin for premium.",
+    ),
     "address": ("That name is not valid", "Use 3-30 lowercase letters, digits, dots or hyphens."),
     "conflict": ("Name already taken", "Somebody grabbed that address. Try another one."),
     "domain": ("Domain not available", "Pick one from the list the bot showed you."),
@@ -337,8 +400,9 @@ def toast(code: str) -> str:
 
 
 # --- admin ---------------------------------------------------------------
-def admin_home(stats: dict[str, int], maintenance: bool) -> str:
+def admin_home(stats: dict[str, int], maintenance: bool, admin_username: str = "") -> str:
     mode = "maintenance" if maintenance else "live"
+    owner = f"owner @{admin_username}" if admin_username else "admins stay online"
     return d.joined(
         (
             f"{d.glyph('admin')} {d.label('Admin console')} {d.SEP} {d.MUTED[0]}{mode}{d.MUTED[1]}",
@@ -357,7 +421,9 @@ def admin_home(stats: dict[str, int], maintenance: bool) -> str:
                     (d.glyph("premium") + f" {stats['premium']}", "premium"),
                 )
             ),
-            d.footer(f"{stats['banned']} banned {d.SEP} maintenance pauses users, admins stay online"),
+            d.footer(
+                f"{stats['banned']} banned {d.SEP} {owner} {d.SEP} maintenance pauses users"
+            ),
         )
     )
 
@@ -521,11 +587,12 @@ def design_gallery() -> list[tuple[str, str]]:
         "inboxes_created": 4,
         "created_at": "2026-11-20T09:00:00+00:00",
         "last_seen": "2026-11-29T10:14:00+00:00",
-        "_limit": 3,
+        "_limit": 2,
+        "referral_bonus": 1,
     }
     stats = {"users": 128, "mailboxes": 73, "messages": 1640, "today_users": 6, "today_messages": 91, "premium": 12, "banned": 1}
     return [
-        ("01 · Welcome", welcome("Ankit", 3, 45)),
+        ("01 · Welcome", welcome("Ankit", 1, 45)),
         ("02 · Dashboard", home(user, [sample_box], 1)),
         ("03 · Inbox ready", created_text(sample_box)),
         ("04 · Inbox card", mailbox_card(sample_box, 1, 2, 45)),
@@ -533,10 +600,17 @@ def design_gallery() -> list[tuple[str, str]]:
         ("06 · Empty inbox", inbox_text(sample_box, [], 1, 0, 8)),
         ("07 · Message", message_text(sample_box, detail)),
         ("08 · New mail alert", new_mail_alert(sample_box, sample_summary)),
-        ("09 · Error", error_text("rate_limit")),
+        ("09 · Error", error_text("limit")),
         ("10 · Banned", banned_text("Spam reports")),
         ("11 · Maintenance", maintenance_text()),
         ("12 · Admin console", admin_home(stats, False)),
         ("13 · Admin user", admin_user(user, 2, 3)),
         ("14 · Settings", settings_text(user)),
+        (
+            "15 · Refer & earn",
+            refer_text(
+                "https://t.me/gravix_bot?start=ref_5610858626", 3, 3, 1, 1
+            ),
+        ),
+        ("16 · New referral", referral_credit("Riya", 1)),
     ]

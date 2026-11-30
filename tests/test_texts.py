@@ -13,9 +13,21 @@ def test_welcome_escapes_user_input():
 
 def test_gallery_covers_every_state():
     gallery = texts.design_gallery()
-    assert len(gallery) == 14
+    assert len(gallery) == 16
     assert all(body.strip() for _, body in gallery)
     assert gallery[0][0].startswith("01")
+
+
+def test_refer_screen_carries_the_link_and_the_earned_slots():
+    text = texts.refer_text("https://t.me/gravix_bot?start=ref_42", 3, 3, 1, 1)
+    assert "https://t.me/gravix_bot?start=ref_42" in text
+    assert "3" in text
+    assert "1 inbox" in text
+
+
+def test_free_plan_copy_says_one_inbox():
+    assert "1 inbox free" in texts.welcome("Ankit", 1, 45)
+    assert "3 inboxes free" in texts.welcome("Ankit", 3, 45)
 
 
 def test_empty_inbox_state_is_a_real_empty_state():

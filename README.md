@@ -22,7 +22,7 @@ Owner / built-in admin id: **5610858626**.
 | --- | --- |
 | `/start` | Branded welcome + main dashboard |
 | `/new` | Create a fresh random inbox |
-| `/menu` | Dashboard (create, custom name, inboxes, settings, premium, help) |
+| `/menu` | Dashboard — every screen is one tap away on the fixed keyboard below the chat |
 | `/help` | How it works, limits, privacy note |
 | `/admin` | Admin console (admin ids only) |
 
@@ -65,7 +65,7 @@ gravix/db.py              SQLite schema + all queries (users, boxes, events)
 gravix/providers.py       mail.tm / mail.gw client, parsing, pool with failover
 gravix/services.py        use cases: create, list, refresh, read, delete, stats
 gravix/handlers/          start, mailbox, admin, fallback routers
-gravix/keyboards.py       every inline keyboard
+gravix/keyboards.py       persistent bottom dock + inline keyboards
 gravix/design.py          glyph + weight tokens for the visual language
 gravix/texts.py           all user-facing copy (escaped, one place)
 gravix/notifier.py        background poll loop for new-mail alerts

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from gravix.config import ProviderSpec
@@ -7,11 +9,12 @@ from gravix.providers import ProviderPool
 from gravix.services import (
     MailboxError,
     MailboxService,
+    mailbox_limit,
     normalise_local,
     random_local_part,
     validate_local,
 )
-from tests.fakes import FakeMailApi
+from tests.fakes import FakeMailApi, FakeMaildrop
 
 
 def test_random_local_parts_are_valid():
@@ -186,3 +189,40 @@ async def test_every_provider_throttled_reports_rate_limit(db, user, settings):
         await service.create(user=user)
     assert caught.value.code == "rate_limit"
     await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_create_rolls_over_to_maildrop_when_mailtm_is_down(db, settings, mail_api):
+    mail_api.fail_with = 503
+    specs = (
+        ProviderSpec("mail.tm", "https://api.mail.tm", "Mail.TM"),
+        ProviderSpec("maildrop.cc", "https://api.maildrop.cc", "Maildrop", kind="maildrop"),
+    )
+    pool = ProviderPool(
+        specs,
+        transports={"mail.tm": mail_api.transport(), "maildrop.cc": FakeMaildrop().transport()},
+        min_interval=0,
+        rate_limit_wait=0,
+    )
+    service = MailboxService(db, pool, replace(settings, providers=specs))
+    created = await db.touch_user(501, "roll", "Roll")
+    box = await service.create(user=created)
+    assert box["address"].endswith("@maildrop.cc")
+    assert box["provider"] == "maildrop.cc"
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_free_plan_allows_one_inbox_and_a_referral_adds_the_next(db, pool, settings):
+    service = MailboxService(db, pool, replace(settings, free_limit=1))
+    created = await db.touch_user(502, "one", "One")
+    assert mailbox_limit(created, service.settings) == 1
+    await service.create(user=created)
+    with pytest.raises(MailboxError) as caught:
+        await service.create(user=created)
+    assert caught.value.code == "limit"
+    await db.grant_referral_bonus(502, 1)
+    refreshed = await db.get_user(502)
+    assert mailbox_limit(refreshed, service.settings) == 2
+    box = await service.create(user=refreshed)
+    assert box["provider"] == "mail.tm"

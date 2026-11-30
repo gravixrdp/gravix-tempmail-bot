@@ -18,7 +18,7 @@ from aiogram.types import (
 from gravix.app import build_dispatcher, create_bot
 from gravix.config import Settings
 from gravix.db import Database
-from gravix.keyboards import AdminCB, MenuCB
+from gravix.keyboards import DOCK_ROWS, NAV_ADMIN, NAV_INBOXES, NAV_SETTINGS, AdminCB, MenuCB
 from gravix.notifier import run_cycle
 from gravix.providers import ProviderPool
 from gravix.services import MailboxService
@@ -117,22 +117,22 @@ async def feed(harness: SimpleNamespace, payload: Message | CallbackQuery, updat
 
 
 @pytest.mark.asyncio
-async def test_start_renders_the_welcome_and_menu(harness):
+async def test_start_renders_the_welcome_and_dock(harness):
     await feed(harness, make_message(GUEST_ID, "/start"))
     sent = harness.rec.last("SendMessage")
     assert sent is not None
     assert "G R A V I X" in sent.text
-    buttons = [row[0].text for row in sent.reply_markup.inline_keyboard]
-    assert any("Create inbox" in label for label in buttons)
-    assert not any("Admin console" in label for label in buttons)
+    rows = [[button.text for button in row] for row in sent.reply_markup.keyboard]
+    assert rows == [list(row) for row in DOCK_ROWS]
+    assert not any(NAV_ADMIN in row for row in rows)
 
 
 @pytest.mark.asyncio
 async def test_admin_sees_the_admin_entry(harness):
     await feed(harness, make_message(ADMIN_ID, "/start"))
     sent = harness.rec.last("SendMessage")
-    buttons = [button.text for row in sent.reply_markup.inline_keyboard for button in row]
-    assert any("Admin console" in label for label in buttons)
+    rows = [[button.text for button in row] for row in sent.reply_markup.keyboard]
+    assert rows == [list(row) for row in DOCK_ROWS] + [[NAV_ADMIN]]
 
 
 @pytest.mark.asyncio
@@ -204,3 +204,45 @@ async def test_notifier_pushes_new_mail(harness, service, user, mail_api, db):
     alerts = [text for text in harness.rec.texts() if "New mail" in text]
     assert alerts, "the notifier should have sent an alert"
     assert "418 902" in alerts[0]
+
+
+def make_tap(tg_id: int, label: str) -> Message:
+    return Message(
+        message_id=9,
+        date=dt.datetime.now(dt.UTC),
+        chat=Chat(id=tg_id, type="private"),
+        from_user=User(id=tg_id, is_bot=False, first_name="Ankit"),
+        text=label,
+    )
+
+
+def dock_of(sent) -> list[list[str]]:
+    return [[button.text for button in row] for row in sent.reply_markup.keyboard]
+
+
+@pytest.mark.asyncio
+async def test_dock_keeps_its_buttons_in_one_fixed_place(harness):
+    expected = [list(row) for row in DOCK_ROWS]
+    layouts = []
+    for update_id, command in enumerate(("/start", "/menu", "/help"), start=1):
+        await feed(harness, make_message(GUEST_ID, command), update_id=update_id)
+        layouts.append(dock_of(harness.rec.last("SendMessage")))
+    assert layouts == [expected, expected, expected]
+
+    await feed(harness, make_tap(GUEST_ID, NAV_INBOXES), update_id=10)
+    assert "No inboxes" in harness.rec.last("SendMessage").text
+
+
+@pytest.mark.asyncio
+async def test_dock_taps_open_screens_from_any_state(harness):
+    await feed(harness, make_message(GUEST_ID, "/start"), update_id=1)
+    await feed(harness, make_callback(GUEST_ID, MenuCB(view="custom").pack(), make_tap(GUEST_ID, "/start")), update_id=2)
+    await feed(harness, make_tap(GUEST_ID, NAV_SETTINGS), update_id=3)
+    sent = harness.rec.last("SendMessage")
+    assert "Settings" in sent.text
+    assert sent.reply_markup.inline_keyboard[0][0].callback_data.startswith("menu:")
+
+    await feed(harness, make_tap(GUEST_ID, DOCK_ROWS[0][0]), update_id=4)
+    sent = harness.rec.last("SendMessage")
+    assert dock_of(sent) == [list(row) for row in DOCK_ROWS]
+    assert "G R A V I X" in sent.text
