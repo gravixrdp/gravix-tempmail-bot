@@ -6,10 +6,10 @@ import logging
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 
-from . import keyboards as kbd
-from . import texts
+from . import screens, texts
 from .config import Settings
 from .db import Database
+from .handlers import common
 from .services import MailboxError, MailboxService
 
 log = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ async def notifier_loop(
     log.info("notifier started, interval %ss", settings.notify_interval)
     while not stop.is_set():
         try:
-            await run_cycle(bot, db, service)
+            await run_cycle(bot, db, service, settings)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -40,7 +40,9 @@ async def notifier_loop(
             continue
 
 
-async def run_cycle(bot: Bot, db: Database, service: MailboxService) -> None:
+async def run_cycle(
+    bot: Bot, db: Database, service: MailboxService, settings: Settings
+) -> None:
     await db.expire_mailboxes()
     boxes = await db.poll_mailboxes(BATCH)
     for box in boxes:
@@ -57,18 +59,23 @@ async def run_cycle(bot: Bot, db: Database, service: MailboxService) -> None:
             continue
         if not fresh:
             continue
-        await _notify(bot, db, box, fresh)
+        await _notify(bot, db, box, fresh, settings)
         await asyncio.sleep(0.3)
 
 
-async def _notify(bot: Bot, db: Database, box: dict, fresh: list) -> None:
+async def _notify(
+    bot: Bot, db: Database, box: dict, fresh: list, settings: Settings
+) -> None:
+    """An alert carries no buttons: it points the keyboard at the inbox instead."""
     try:
+        await db.set_screen(box["tg_id"], screens.MAIL, screens.pack(box["id"], 1))
+        markup = common.dock(settings, box["tg_id"], inbox=True, alerts=True)
         if len(fresh) > BURST:
-            rows = await db.messages_for(box["id"], limit=6)
             await bot.send_message(
                 box["tg_id"],
                 texts.burst_alert(box, len(fresh)),
-                reply_markup=kbd.inbox_kb(box, rows, 1, 1),
+                reply_markup=markup,
+                link_preview_options=common.NO_PREVIEW,
             )
             for item in fresh:
                 await db.mark_notified(box["id"], item.id)
@@ -77,7 +84,8 @@ async def _notify(bot: Bot, db: Database, box: dict, fresh: list) -> None:
             await bot.send_message(
                 box["tg_id"],
                 texts.new_mail_alert(box, item),
-                reply_markup=kbd.message_kb(box, item.id, ()),
+                reply_markup=markup,
+                link_preview_options=common.NO_PREVIEW,
             )
             await db.mark_notified(box["id"], item.id)
             await asyncio.sleep(0.1)

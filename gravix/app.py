@@ -20,7 +20,10 @@ log = logging.getLogger(__name__)
 COMMANDS = (
     BotCommand(command="start", description="Open GRAVIX Mail"),
     BotCommand(command="new", description="Create a fresh inbox"),
-    BotCommand(command="menu", description="Dashboard"),
+    BotCommand(command="inbox", description="Open your inbox"),
+    BotCommand(command="points", description="Wallet and points"),
+    BotCommand(command="refer", description="Invite and earn a point"),
+    BotCommand(command="settings", description="Alerts and plan"),
     BotCommand(command="help", description="How it works"),
     BotCommand(command="admin", description="Admin console"),
 )

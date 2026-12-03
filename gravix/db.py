@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS users (
     points          INTEGER NOT NULL DEFAULT 3,
     points_earned   INTEGER NOT NULL DEFAULT 3,
     points_spent    INTEGER NOT NULL DEFAULT 0,
+    screen          TEXT NOT NULL DEFAULT 'home',
+    screen_arg      TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL,
     last_seen       TEXT NOT NULL
 );
@@ -133,6 +135,8 @@ class Database:
             ("points", f"INTEGER NOT NULL DEFAULT {economy.SIGNUP_POINTS}"),
             ("points_earned", f"INTEGER NOT NULL DEFAULT {economy.SIGNUP_POINTS}"),
             ("points_spent", "INTEGER NOT NULL DEFAULT 0"),
+            ("screen", "TEXT NOT NULL DEFAULT 'home'"),
+            ("screen_arg", "TEXT NOT NULL DEFAULT ''"),
         ):
             if name not in existing:
                 await self.conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
@@ -202,6 +206,30 @@ class Database:
             "UPDATE users SET inboxes_created = inboxes_created + 1 WHERE tg_id = ?", (tg_id,)
         )
         await self.conn.commit()
+
+    async def set_screen(self, tg_id: int, screen: str, arg: str = "") -> None:
+        """Remember where the person stands: the keyboard answers from this."""
+        await self.conn.execute(
+            "UPDATE users SET screen = ?, screen_arg = ? WHERE tg_id = ?", (screen, arg, tg_id)
+        )
+        await self.conn.commit()
+
+    async def users_page(self, limit: int, offset: int = 0) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT tg_id, username, first_name, points, is_premium, is_banned, last_seen
+            FROM users
+            ORDER BY last_seen DESC, tg_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (limit, offset),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+    async def user_count(self) -> int:
+        cur = await self.conn.execute("SELECT COUNT(*) AS n FROM users")
+        row = await cur.fetchone()
+        return int(row["n"]) if row else 0
 
     # referrals -------------------------------------------------------------
     async def attach_referrer(self, tg_id: int, referrer_id: int, *, window_seconds: int = 600) -> bool:

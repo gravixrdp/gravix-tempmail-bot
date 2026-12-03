@@ -1,81 +1,65 @@
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
+from contextlib import suppress
 
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    LinkPreviewOptions,
-    ReplyKeyboardMarkup,
-)
+from aiogram.types import LinkPreviewOptions, Message, ReplyKeyboardMarkup
 
-from .. import economy
+from .. import economy, texts
+from .. import keyboards as kbd
 from ..config import Settings
 from ..db import Database
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 
-async def play_progress(
-    call: CallbackQuery,
-    frames: list[str],
-    delay: float,
-    markup: InlineKeyboardMarkup | None = None,
-) -> None:
-    """Edit the card through the creation frames so the wait is visible.
+async def send(message: Message, text: str, markup: ReplyKeyboardMarkup | None = None) -> Message:
+    """Every screen goes out the same way: a card, and the dock under it."""
+    return await message.answer(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
 
-    A delay of 0 (the default in tests) skips the motion entirely and lets the
-    caller show the final card in one edit.
+
+async def animate(message: Message, frames: list[str], delay: float) -> Message | None:
+    """Spin a placeholder through its frames so a slow create never looks frozen.
+
+    Returns the placeholder on its last frame so the caller can edit it into the
+    finished screen, or ``None`` when motion is switched off.
     """
-    message = call.message
-    if message is None or delay <= 0:
-        return
-    for frame in frames:
-        try:
-            await message.edit_text(frame, reply_markup=markup, link_preview_options=NO_PREVIEW)
-        except TelegramBadRequest:
-            break
+    if delay <= 0 or len(frames) < 2:
+        return None
+    note = await send(message, frames[0])
+    for frame in frames[1:]:
         await asyncio.sleep(delay)
+        with suppress(TelegramBadRequest):
+            await note.edit_text(frame, link_preview_options=NO_PREVIEW)
+    return note
 
 
-async def edit(call: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
-    """Edit the message a button belongs to, or send a fresh one if it is gone."""
-    message = call.message
-    if message is None:
-        await call.bot.send_message(
-            call.from_user.id, text, reply_markup=markup, link_preview_options=NO_PREVIEW
-        )
-        return
-    try:
-        await message.edit_text(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
-    except TelegramBadRequest as exc:
-        if "message is not modified" in str(exc):
+async def finish(
+    note: Message | None, message: Message, text: str, markup: ReplyKeyboardMarkup
+) -> None:
+    """Put the real screen where the animation was, or send it fresh."""
+    if note is not None:
+        with suppress(TelegramBadRequest):
+            await note.edit_text(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
             return
-        await message.answer(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
+    await send(message, text, markup)
+
+
+def dock(settings: Settings, tg_id: int, **kwargs) -> ReplyKeyboardMarkup:
+    return kbd.dock_kb(is_admin=settings.is_admin(tg_id), **kwargs)
 
 
 async def owned_box(db: Database, box_id: int, tg_id: int) -> dict | None:
     box = await db.get_mailbox(box_id)
-    if box is None or box["tg_id"] != tg_id or not box["active"]:
-        return None
-    if economy.remaining(box.get("expires_at")) <= dt.timedelta(0):
+    if box is None or box["tg_id"] != tg_id:
         return None
     return box
 
 
 async def home_text(db: Database, user: dict) -> str:
-    from .. import texts
-
     boxes = await db.mailboxes_for(user["tg_id"])
-    unread = 0
-    for box in boxes:
-        unread += await db.unread_count(box["id"])
+    unread = sum(await asyncio.gather(*(db.unread_count(box["id"]) for box in boxes))) if boxes else 0
+    if not boxes:
+        return texts.welcome(user["first_name"] or "there", economy.wallet(user), 45)
     return texts.home(user, boxes, unread)
-
-
-def dock(settings: Settings, tg_id: int) -> ReplyKeyboardMarkup:
-    from .. import keyboards as kbd
-
-    return kbd.dock_kb(is_admin=settings.is_admin(tg_id))

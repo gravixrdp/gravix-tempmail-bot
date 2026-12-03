@@ -1,216 +1,352 @@
+"""Admin console: everyone at a glance, and points handed out in one tap.
+
+The user list opens straight away — newest activity first, each row carrying the
+name, the Telegram id and the wallet — because finding a person should never
+need an id typed by hand. Tapping a number opens that card, and the same
+keyboard band then gives points, premium or a ban.
+"""
+
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import Message
 
 from .. import design as d
-from .. import economy, texts
+from .. import economy, screens, texts
 from .. import keyboards as kbd
 from ..config import Settings
 from ..db import Database
-from ..keyboards import AdminCB
 from ..states import AdminFlow
 from . import common
 
 log = logging.getLogger(__name__)
 router = Router(name="admin")
 
+USERS_PER_PAGE = 6
+MAX_GRANT = 1000
+TOGGLES = {
+    kbd.USER_BAN,
+    kbd.USER_UNBAN,
+    kbd.USER_PREMIUM_ON,
+    kbd.USER_PREMIUM_OFF,
+}
+
 
 async def _maintenance_on(db: Database) -> bool:
     return await db.get_setting("maintenance", "off") == "on"
-
-
-async def console(db: Database, admin_username: str = "") -> tuple[str, InlineKeyboardMarkup]:
-    maintenance = await _maintenance_on(db)
-    return texts.admin_home(
-        await db.stats(), maintenance, admin_username
-    ), kbd.admin_menu(maintenance)
-
-
-async def _user_card(db: Database, tg_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
-    user = await db.get_user(tg_id)
-    if user is None:
-        return None
-    boxes = await db.mailbox_count(tg_id)
-    return texts.admin_user(user, boxes, economy.wallet(user)), kbd.admin_user_kb(user)
 
 
 def _allowed(settings: Settings, tg_id: int) -> bool:
     return settings.is_admin(tg_id)
 
 
-@router.message(Command("admin"))
-async def admin_command(message: Message, db: Database, settings: Settings) -> None:
-    if not _allowed(settings, message.from_user.id):
-        await message.answer("That command belongs to the admin.")
-        return
-    text, markup = await console(db, settings.admin_username)
-    await message.answer(text, reply_markup=markup)
+def _dock(settings: Settings, tg_id: int, maintenance: bool, **kwargs):
+    return common.dock(settings, tg_id, admin=True, maintenance=maintenance, **kwargs)
 
 
-@router.callback_query(AdminCB.filter(F.action.in_({"home", "stats"})))
-async def admin_home(call: CallbackQuery, db: Database, settings: Settings, state: FSMContext) -> None:
-    if not _allowed(settings, call.from_user.id):
-        await call.answer("Admins only", show_alert=True)
-        return
-    await state.clear()
-    await call.answer()
-    text, markup = await console(db, settings.admin_username)
-    await common.edit(call, text, markup)
-
-
-@router.callback_query(AdminCB.filter(F.action == "find"))
-async def ask_user(call: CallbackQuery, settings: Settings, state: FSMContext) -> None:
-    if not _allowed(settings, call.from_user.id):
-        await call.answer("Admins only", show_alert=True)
-        return
-    await call.answer()
-    await state.set_state(AdminFlow.find_user)
-    await common.edit(call, texts.find_user_prompt(), kbd.cancel_kb())
-
-
-@router.message(AdminFlow.find_user, F.text)
-async def lookup_user(message: Message, state: FSMContext, db: Database, settings: Settings) -> None:
-    if not _allowed(settings, message.from_user.id):
-        return
-    raw = (message.text or "").strip().lstrip("@")
-    if not raw.isdigit():
-        await message.answer("Send a numeric Telegram id.", reply_markup=kbd.cancel_kb())
-        return
-    card = await _user_card(db, int(raw))
-    if card is None:
-        await message.answer(f"No user with id {raw}.", reply_markup=kbd.cancel_kb())
-        return
-    await state.clear()
-    await message.answer(card[0], reply_markup=card[1])
-
-
-@router.callback_query(AdminCB.filter(F.action == "user"))
-async def show_user(call: CallbackQuery, callback_data: AdminCB, db: Database, settings: Settings) -> None:
-    if not _allowed(settings, call.from_user.id):
-        await call.answer("Admins only", show_alert=True)
-        return
-    try:
-        tg_id = int(callback_data.arg)
-    except ValueError:
-        await call.answer("Bad id", show_alert=True)
-        return
-    card = await _user_card(db, tg_id)
-    if card is None:
-        await call.answer("No such user", show_alert=True)
-        return
-    await call.answer()
-    await common.edit(call, card[0], card[1])
-
-
-@router.callback_query(AdminCB.filter(F.action.in_({"ban", "unban", "premium_on", "premium_off"})))
-async def change_user(call: CallbackQuery, callback_data: AdminCB, db: Database, settings: Settings) -> None:
-    if not _allowed(settings, call.from_user.id):
-        await call.answer("Admins only", show_alert=True)
-        return
-    try:
-        tg_id = int(callback_data.arg)
-    except ValueError:
-        await call.answer("Bad id", show_alert=True)
-        return
-    action = callback_data.action
-    if action == "ban":
-        await db.set_ban(tg_id, True, "Banned by admin")
-        await db.log_event("user.ban", str(tg_id), call.from_user.id)
-        toast = "User banned"
-    elif action == "unban":
-        await db.set_ban(tg_id, False, None)
-        await db.log_event("user.unban", str(tg_id), call.from_user.id)
-        toast = "User unbanned"
-    elif action == "premium_on":
-        await db.set_premium(tg_id, True)
-        await db.log_event("user.premium_on", str(tg_id), call.from_user.id)
-        toast = "Premium granted"
-    else:
-        await db.set_premium(tg_id, False)
-        await db.log_event("user.premium_off", str(tg_id), call.from_user.id)
-        toast = "Premium removed"
-    card = await _user_card(db, tg_id)
-    await call.answer(toast)
-    if card is not None:
-        await common.edit(call, card[0], card[1])
-
-
-@router.callback_query(AdminCB.filter(F.action == "maintenance"))
-async def toggle_maintenance(call: CallbackQuery, db: Database, settings: Settings) -> None:
-    if not _allowed(settings, call.from_user.id):
-        await call.answer("Admins only", show_alert=True)
-        return
-    current = await _maintenance_on(db)
-    await db.set_setting("maintenance", "off" if current else "on")
-    await db.log_event("maintenance", "off" if current else "on", call.from_user.id)
-    await call.answer("Back online" if current else "Maintenance on")
-    text, markup = await console(db, settings.admin_username)
-    await common.edit(call, text, markup)
-
-
-@router.callback_query(AdminCB.filter(F.action == "events"))
-async def show_events(call: CallbackQuery, db: Database, settings: Settings) -> None:
-    if not _allowed(settings, call.from_user.id):
-        await call.answer("Admins only", show_alert=True)
-        return
-    await call.answer()
-    events = await db.recent_events(8)
-    await common.edit(call, texts.admin_events(events), kbd.admin_menu(await _maintenance_on(db)))
-
-
-@router.callback_query(AdminCB.filter(F.action == "design"))
-async def design_gallery(call: CallbackQuery, settings: Settings) -> None:
-    if not _allowed(settings, call.from_user.id):
-        await call.answer("Admins only", show_alert=True)
-        return
-    await call.answer("Rendering every state")
-    if call.message is None:
-        return
-    for label, text in texts.design_gallery():
-        await call.message.answer(f"{d.label(label)}\n{d.rule()}\n\n{text}")
-
-
-@router.callback_query(AdminCB.filter(F.action == "broadcast"))
-async def broadcast_start(call: CallbackQuery, settings: Settings, state: FSMContext) -> None:
-    if not _allowed(settings, call.from_user.id):
-        await call.answer("Admins only", show_alert=True)
-        return
-    await call.answer()
-    await state.set_state(AdminFlow.broadcast_text)
-    await common.edit(call, texts.broadcast_prompt(), kbd.cancel_kb())
-
-
-@router.message(AdminFlow.broadcast_text, F.text)
-async def broadcast_prepare(message: Message, state: FSMContext, db: Database, settings: Settings) -> None:
-    if not _allowed(settings, message.from_user.id):
-        return
-    body = message.text or ""
-    if len(body) > 3500:
-        await message.answer("3000 characters is the safe limit — trim it a little.")
-        return
-    recipients = len(await db.all_user_ids())
-    await state.update_data(body=body)
-    await state.set_state(AdminFlow.broadcast_preview)
-    await message.answer(
-        texts.broadcast_preview(body, recipients), reply_markup=kbd.broadcast_confirm_kb()
+def _user_dock(settings: Settings, tg_id: int, user: dict, maintenance: bool):
+    return _dock(
+        settings,
+        tg_id,
+        maintenance,
+        user=True,
+        banned=bool(user["is_banned"]),
+        premium=bool(user["is_premium"]),
     )
 
 
-@router.callback_query(AdminFlow.broadcast_preview, AdminCB.filter(F.action == "broadcast_send"))
-async def broadcast_send(call: CallbackQuery, state: FSMContext, db: Database, settings: Settings, bot: Bot) -> None:
-    if not _allowed(settings, call.from_user.id):
-        await call.answer("Admins only", show_alert=True)
+async def console(
+    message: Message, db: Database, settings: Settings, db_user: dict
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        await common.send(
+            message, "The admin console is not open on this account.", common.dock(settings, db_user["tg_id"])
+        )
         return
-    data = await state.get_data()
+    maintenance = await _maintenance_on(db)
+    await db.set_screen(db_user["tg_id"], screens.ADMIN)
+    await common.send(
+        message,
+        texts.admin_home(await db.stats(), maintenance, settings.admin_username),
+        _dock(settings, db_user["tg_id"], maintenance),
+    )
+
+
+async def users_screen(
+    message: Message, db: Database, settings: Settings, db_user: dict, page: int = 1
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    total = await db.user_count()
+    pages = max(1, math.ceil(total / USERS_PER_PAGE))
+    page = max(1, min(page, pages))
+    rows = await db.users_page(USERS_PER_PAGE, (page - 1) * USERS_PER_PAGE)
+    choices = [
+        kbd.option(index, f"{user['first_name'] or 'no name'} · {user['tg_id']} · {user['points']} pt")
+        for index, user in enumerate(rows, 1)
+    ]
+    pager = (kbd.PAGE_PREV, kbd.PAGE_NEXT) if pages > 1 else ()
+    maintenance = await _maintenance_on(db)
+    await db.set_screen(db_user["tg_id"], screens.USERS, screens.pack(page))
+    await common.send(
+        message,
+        texts.admin_users(rows, page, pages, total),
+        _dock(settings, db_user["tg_id"], maintenance, choices=choices, pager=pager),
+    )
+
+
+async def user_screen(
+    message: Message,
+    db: Database,
+    settings: Settings,
+    db_user: dict,
+    tg_id: int,
+    notice: str = "",
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    user = await db.get_user(tg_id)
+    if user is None:
+        await users_screen(message, db, settings, db_user)
+        return
+    boxes = await db.mailbox_count(tg_id)
+    maintenance = await _maintenance_on(db)
+    await db.set_screen(db_user["tg_id"], screens.USER, screens.pack(tg_id))
+    markup = _dock(
+        settings,
+        db_user["tg_id"],
+        maintenance,
+        user=True,
+        banned=bool(user["is_banned"]),
+        premium=bool(user["is_premium"]),
+    )
+    card = texts.admin_user(user, boxes, economy.wallet(user))
+    await common.send(message, f"{notice}\n\n{card}" if notice else card, markup)
+
+
+@router.message(Command("users"))
+async def users_command(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
     await state.clear()
-    body = data.get("body") or ""
-    await call.answer("Sending now")
+    await users_screen(message, db, settings, db_user)
+
+
+@router.message(F.text == kbd.ADMIN_USERS)
+async def on_users(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
+    await state.clear()
+    await users_screen(message, db, settings, db_user)
+
+
+@router.message(screens.Screen(screens.USERS), F.text.regexp(r"^\d{1,2}\.\s"))
+async def pick_user(message: Message, db: Database, settings: Settings, db_user: dict) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    page = int("0" + (db_user.get("screen_arg") or "1")) or 1
+    rows = await db.users_page(USERS_PER_PAGE, (page - 1) * USERS_PER_PAGE)
+    index = screens.number(message.text)
+    if not index or index > len(rows):
+        await users_screen(message, db, settings, db_user, page)
+        return
+    await user_screen(message, db, settings, db_user, rows[index - 1]["tg_id"])
+
+
+@router.message(screens.Screen(screens.USERS), F.text.in_(kbd.PAGE_LABELS))
+async def turn_users(
+    message: Message, db: Database, settings: Settings, db_user: dict
+) -> None:
+    page = int("0" + (db_user.get("screen_arg") or "1")) or 1
+    await users_screen(
+        message, db, settings, db_user, page + (1 if message.text == kbd.PAGE_NEXT else -1)
+    )
+
+
+@router.message(screens.Screen(screens.USER), F.text.in_(kbd.GRANTS))
+async def give_points(
+    message: Message, db: Database, settings: Settings, db_user: dict
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    target = int(db_user.get("screen_arg") or "0")
+    amount = kbd.GRANTS[message.text or ""]
+    await db.grant_points(target, amount, "admin")
+    await db.log_event("admin.points", f"{target} +{amount}", db_user["tg_id"])
+    user = await db.get_user(target)
+    if user is None:
+        await users_screen(message, db, settings, db_user)
+        return
+    await common.send(
+        message,
+        texts.points_granted(user, amount, economy.wallet(user)),
+        _user_dock(settings, db_user["tg_id"], user, await _maintenance_on(db)),
+    )
+
+
+@router.message(screens.Screen(screens.USER), F.text == kbd.GRANT_CUSTOM)
+async def ask_amount(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    target = int(db_user.get("screen_arg") or "0")
+    user = await db.get_user(target)
+    if user is None:
+        await users_screen(message, db, settings, db_user)
+        return
+    await state.set_state(AdminFlow.grant_amount)
+    await common.send(
+        message,
+        texts.grant_prompt(),
+        _user_dock(settings, db_user["tg_id"], user, await _maintenance_on(db)),
+    )
+
+
+@router.message(AdminFlow.grant_amount, F.text)
+async def custom_amount(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    if (message.text or "").strip() in kbd.NAV_LABELS | kbd.ADMIN_LABELS:
+        return
+    target = int(db_user.get("screen_arg") or "0")
+    user = await db.get_user(target)
+    if user is None:
+        await state.clear()
+        await users_screen(message, db, settings, db_user)
+        return
+    markup = _user_dock(settings, db_user["tg_id"], user, await _maintenance_on(db))
+    raw = (message.text or "").strip().lstrip("+-")
+    amount = min(MAX_GRANT, int(raw)) if raw.isdigit() else 0
+    if amount < 1:
+        await common.send(message, texts.grant_prompt(), markup)
+        return
+    await state.clear()
+    await db.grant_points(target, amount, "admin")
+    await db.log_event("admin.points", f"{target} +{amount}", db_user["tg_id"])
+    fresh = await db.get_user(target) or user
+    await common.send(
+        message,
+        texts.points_granted(fresh, amount, economy.wallet(fresh)),
+        _user_dock(settings, db_user["tg_id"], fresh, await _maintenance_on(db)),
+    )
+
+
+@router.message(screens.Screen(screens.USER), F.text.in_(TOGGLES))
+async def toggle_user(message: Message, db: Database, settings: Settings, db_user: dict) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    target = int(db_user.get("screen_arg") or "0")
+    label = message.text or ""
+    if label == kbd.USER_BAN:
+        await db.set_ban(target, True, "Banned by admin")
+        await db.log_event("user.ban", str(target), db_user["tg_id"])
+    elif label == kbd.USER_UNBAN:
+        await db.set_ban(target, False, None)
+        await db.log_event("user.unban", str(target), db_user["tg_id"])
+    elif label == kbd.USER_PREMIUM_ON:
+        await db.set_premium(target, True)
+        await db.log_event("user.premium_on", str(target), db_user["tg_id"])
+    else:
+        await db.set_premium(target, False)
+        await db.log_event("user.premium_off", str(target), db_user["tg_id"])
+    await user_screen(message, db, settings, db_user, target)
+
+
+@router.message(F.text.in_({kbd.ADMIN_MAINTENANCE_ON, kbd.ADMIN_MAINTENANCE_OFF}))
+async def toggle_maintenance(
+    message: Message, db: Database, settings: Settings, db_user: dict
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    current = await _maintenance_on(db)
+    await db.set_setting("maintenance", "off" if current else "on")
+    await db.log_event("maintenance", "off" if current else "on", db_user["tg_id"])
+    await console(message, db, settings, db_user)
+
+
+@router.message(F.text == kbd.ADMIN_EVENTS)
+async def show_events(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    await state.clear()
+    events = await db.recent_events(8)
+    await db.set_screen(db_user["tg_id"], screens.EVENTS)
+    await common.send(
+        message,
+        texts.admin_events(events),
+        _dock(settings, db_user["tg_id"], await _maintenance_on(db)),
+    )
+
+
+@router.message(F.text == kbd.ADMIN_DESIGN)
+async def design_gallery(
+    message: Message, db: Database, settings: Settings, db_user: dict
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    for label, body in texts.design_gallery():
+        await common.send(message, f"{d.label(label)}\n{d.rule()}\n\n{body}")
+
+
+@router.message(F.text == kbd.ADMIN_BROADCAST)
+async def broadcast_start(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    await state.set_state(AdminFlow.broadcast_text)
+    await common.send(
+        message,
+        texts.broadcast_prompt(),
+        _dock(settings, db_user["tg_id"], await _maintenance_on(db), confirm=True),
+    )
+
+
+@router.message(AdminFlow.broadcast_text, F.text)
+async def broadcast_prepare(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    if (message.text or "").strip() in kbd.NAV_LABELS | kbd.ADMIN_LABELS:
+        return
+    body = message.text or ""
+    if len(body) > 3500:
+        await common.send(message, "3000 characters is the safe limit — trim it a little.")
+        return
+    recipients = len(await db.all_user_ids())
+    await state.update_data(body=body)
+    await state.clear()
+    await db.set_screen(db_user["tg_id"], screens.BROADCAST)
+    await common.send(
+        message,
+        texts.broadcast_preview(body, recipients),
+        _dock(settings, db_user["tg_id"], await _maintenance_on(db), confirm=True),
+    )
+
+
+@router.message(screens.Screen(screens.BROADCAST), F.text == kbd.CONFIRM_YES)
+async def broadcast_send(
+    message: Message, db: Database, settings: Settings, db_user: dict, bot: Bot, state: FSMContext
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    body = (await state.get_data()).get("body") or ""
+    await state.clear()
+    await console(message, db, settings, db_user)
+    if not body:
+        return
     sent = failed = 0
     for tg_id in await db.all_user_ids():
         try:
@@ -220,5 +356,23 @@ async def broadcast_send(call: CallbackQuery, state: FSMContext, db: Database, s
             failed += 1
         await asyncio.sleep(0.05)
     await db.log_broadcast(body, sent, failed)
-    await db.log_event("broadcast", f"{sent} sent / {failed} failed", call.from_user.id)
-    await common.edit(call, texts.broadcast_result(sent, failed), kbd.admin_menu(await _maintenance_on(db)))
+    await db.log_event("broadcast", f"{sent} sent / {failed} failed", db_user["tg_id"])
+    await common.send(
+        message,
+        texts.broadcast_result(sent, failed),
+        _dock(settings, db_user["tg_id"], await _maintenance_on(db)),
+    )
+
+
+@router.message(screens.Screen(screens.BROADCAST), F.text == kbd.CONFIRM_NO)
+async def broadcast_cancel(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    await state.clear()
+    await common.send(
+        message,
+        "Broadcast thrown away. Nothing was sent.",
+        _dock(settings, db_user["tg_id"], await _maintenance_on(db)),
+    )

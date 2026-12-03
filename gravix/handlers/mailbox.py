@@ -1,336 +1,465 @@
+"""Inbox flows driven entirely by the bottom keyboard.
+
+No card carries buttons any more: a tap is a plain message such as "↻ Sync" or
+"3.", and the screen stored on the user row says what it means. That keeps every
+control in one place and makes an old card harmless — it can never act on the
+wrong inbox.
+"""
+
 from __future__ import annotations
 
-import asyncio
 import math
 from contextlib import suppress
 
 from aiogram import F, Router
+from aiogram.enums import ChatAction
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.types import BufferedInputFile, Message
 
-from .. import economy, texts
+from .. import economy, screens, texts
 from .. import keyboards as kbd
 from ..config import Settings
 from ..db import Database
-from ..keyboards import BoxCB, MenuCB
 from ..services import MailboxError, MailboxService, normalise_local, validate_local
 from ..states import InboxFlow
-from ..utils import safe_filename
+from ..utils import safe_filename, truncate
 from . import common
 
 router = Router(name="mailbox")
+
 PER_PAGE = 6
+ALERTS_LABELS = {kbd.BOX_ALERTS_ON: True, kbd.BOX_ALERTS_OFF: False}
 
 
-def _error_kb(code: str) -> InlineKeyboardMarkup:
-    return kbd.points_kb() if code in ("points", "expired") else kbd.retry_create()
+# --- shared pieces --------------------------------------------------------
+def _dock(settings: Settings, user: dict, **kwargs):
+    return common.dock(settings, user["tg_id"], **kwargs)
 
 
-def _gone_alert() -> str:
-    return "This inbox expired or was removed"
+async def _remember(db: Database, user: dict, screen: str, arg: str = "") -> None:
+    await db.set_screen(user["tg_id"], screen, arg)
 
 
-async def _animate(call: CallbackQuery, settings: Settings, custom: bool = False) -> None:
-    frames = texts.create_frames(custom)
-    await common.play_progress(call, frames[:-1], settings.motion_delay)
-
-
-async def _animate_message(
-    message: Message, settings: Settings, custom: bool = False
-) -> Message | None:
-    """The /new path has no card to edit, so it grows its own placeholder."""
-    frames = texts.create_frames(custom)
-    if settings.motion_delay <= 0:
+async def _box_for(db: Database, user: dict) -> dict | None:
+    """The inbox the current screen belongs to, if there is one."""
+    box_id = screens.box_id(user)
+    if box_id is None:
         return None
-    note = await message.answer(frames[0])
-    for frame in frames[1:-1]:
-        with suppress(Exception):
-            await note.edit_text(frame)
-        await asyncio.sleep(settings.motion_delay)
-    return note
+    return await common.owned_box(db, box_id, user["tg_id"])
 
 
-async def list_card(db: Database, tg_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    boxes = await db.mailboxes_for(tg_id)
+async def _fail(message: Message, settings: Settings, user: dict, code: str, **kwargs) -> None:
+    await common.send(message, texts.error_text(code), _dock(settings, user, **kwargs))
+
+
+# --- screens --------------------------------------------------------------
+async def new_screen(message: Message, db: Database, settings: Settings, user: dict) -> None:
+    await _remember(db, user, screens.NEW)
+    prompt = texts.new_inbox_prompt(economy.wallet(user))
+    await common.send(message, prompt, _dock(settings, user, create=True))
+
+
+async def list_screen(
+    message: Message, db: Database, settings: Settings, user: dict, page: int = 1
+) -> None:
+    boxes = await db.mailboxes_for(user["tg_id"])
     if not boxes:
-        return texts.no_mailboxes(), kbd.new_inbox_kb()
-    unread_map = {}
-    for box in boxes:
-        unread_map[box["id"]] = await db.unread_count(box["id"])
-    return texts.box_list(boxes, unread_map), kbd.box_list_kb(boxes)
+        await _remember(db, user, screens.INBOXES, "1")
+        await common.send(message, texts.no_mailboxes(), _dock(settings, user, create=True))
+        return
+    pages = max(1, math.ceil(len(boxes) / PER_PAGE))
+    page = max(1, min(page, pages))
+    window = boxes[(page - 1) * PER_PAGE : page * PER_PAGE]
+    unread = {box["id"]: await db.unread_count(box["id"]) for box in window}
+    choices = [kbd.option(index, box["address"]) for index, box in enumerate(window, 1)]
+    pager = (kbd.PAGE_PREV, kbd.PAGE_NEXT) if pages > 1 else ()
+    await _remember(db, user, screens.INBOXES, screens.pack(page))
+    await common.send(
+        message,
+        texts.box_list(window, unread, page, pages),
+        _dock(settings, user, choices=choices, pager=pager, create=True),
+    )
 
 
-async def _render_inbox(call: CallbackQuery, db: Database, box: dict, page: int) -> None:
+async def mail_screen(
+    message: Message,
+    db: Database,
+    settings: Settings,
+    user: dict,
+    box: dict,
+    page: int = 1,
+    notice: str = "",
+) -> None:
     total = await db.message_count(box["id"])
     pages = max(1, math.ceil(total / PER_PAGE))
     page = max(1, min(page, pages))
     rows = await db.messages_for(box["id"], PER_PAGE, (page - 1) * PER_PAGE)
-    await common.edit(
-        call,
-        texts.inbox_text(box, rows, page, total, PER_PAGE),
-        kbd.inbox_kb(box, rows, page, pages),
-    )
-
-
-async def _render_card(call: CallbackQuery, db: Database, box: dict, settings: Settings) -> None:
-    unread = await db.unread_count(box["id"])
-    total = await db.message_count(box["id"])
-    await common.edit(
-        call,
-        texts.mailbox_card(box, unread, total, settings.notify_interval),
-        kbd.mailbox_actions(box, unread),
-    )
-
-
-# --- creating ------------------------------------------------------------
-@router.callback_query(MenuCB.filter(F.view == "create"))
-async def create_random(
-    call: CallbackQuery, service: MailboxService, settings: Settings, db_user: dict
-) -> None:
-    if not economy.can_afford(db_user, custom=False):
-        await call.answer("Not enough points", show_alert=True)
-        await common.edit(call, texts.error_text("points"), kbd.points_kb())
-        return
-    await call.answer("Creating your inbox")
-    await _animate(call, settings)
-    try:
-        box = await service.create(user=db_user)
-    except MailboxError as exc:
-        await common.edit(call, texts.error_text(exc.code), _error_kb(exc.code))
-        return
-    await common.edit(call, texts.created_text(box), kbd.created_actions(box))
-
-
-@router.message(Command("new"))
-async def new_command(
-    message: Message, service: MailboxService, settings: Settings, db_user: dict
-) -> None:
-    if not economy.can_afford(db_user, custom=False):
-        await message.answer(texts.error_text("points"), reply_markup=kbd.points_kb())
-        return
-    note = await _animate_message(message, settings)
-    try:
-        box = await service.create(user=db_user)
-    except MailboxError as exc:
-        target = note or message
-        await target.answer(texts.error_text(exc.code), reply_markup=_error_kb(exc.code))
-        return
-    if note is not None:
-        await note.edit_text(texts.created_text(box), reply_markup=kbd.created_actions(box))
-    else:
-        await message.answer(texts.created_text(box), reply_markup=kbd.created_actions(box))
-
-
-@router.callback_query(MenuCB.filter(F.view == "custom"))
-async def ask_custom(call: CallbackQuery, state, db_user: dict) -> None:
-    await call.answer()
-    await state.set_state(InboxFlow.waiting_local)
-    await common.edit(call, texts.custom_prompt(economy.wallet(db_user)))
-
-
-@router.message(InboxFlow.waiting_local, F.text)
-async def take_custom_name(message: Message, state, service: MailboxService, db_user: dict) -> None:
-    if economy.wallet(db_user) < economy.CUSTOM_COST:
-        await state.clear()
-        await message.answer(texts.error_text("points"), reply_markup=kbd.points_kb())
-        return
-    local = normalise_local(message.text or "")
-    if not validate_local(local):
-        await message.answer(texts.error_text("address"))
-        return
-    try:
-        domains = await service.domains()
-    except MailboxError as exc:
-        await state.clear()
-        await message.answer(texts.error_text(exc.code), reply_markup=_error_kb(exc.code))
-        return
-    await state.update_data(local=local)
-    await state.set_state(InboxFlow.choosing_domain)
-    await message.answer(texts.domain_prompt(domains), reply_markup=kbd.domains_kb(domains))
-
-
-@router.callback_query(InboxFlow.choosing_domain, BoxCB.filter(F.action == "pick_domain"))
-async def pick_domain(
-    call: CallbackQuery,
-    callback_data: BoxCB,
-    state,
-    service: MailboxService,
-    settings: Settings,
-    db_user: dict,
-) -> None:
-    data = await state.get_data()
-    await state.clear()
-    local = data.get("local")
-    if not local:
-        await call.answer("Start again, please", show_alert=True)
-        await common.edit(call, texts.no_mailboxes())
-        return
-    if not economy.can_afford(db_user, custom=True):
-        await call.answer("Not enough points", show_alert=True)
-        await common.edit(call, texts.error_text("points"), kbd.points_kb())
-        return
-    await call.answer("Creating your inbox")
-    await _animate(call, settings, custom=True)
-    try:
-        box = await service.create(user=db_user, local=local, domain=callback_data.arg)
-    except MailboxError as exc:
-        await common.edit(call, texts.error_text(exc.code), _error_kb(exc.code))
-        return
-    await common.edit(call, texts.created_text(box), kbd.created_actions(box))
-
-
-# --- browsing ------------------------------------------------------------
-@router.callback_query(MenuCB.filter(F.view == "list"))
-async def list_boxes(call: CallbackQuery, db: Database, db_user: dict) -> None:
-    await call.answer()
-    text, markup = await list_card(db, db_user["tg_id"])
-    await common.edit(call, text, markup)
-
-
-@router.callback_query(BoxCB.filter(F.action == "open"))
-async def open_box(call: CallbackQuery, callback_data: BoxCB, db: Database, settings: Settings) -> None:
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
-    if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
-        return
-    await call.answer()
-    await _render_card(call, db, box, settings)
-
-
-@router.callback_query(BoxCB.filter(F.action == "inbox"))
-async def open_inbox(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
-    if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
-        return
-    await call.answer()
-    with suppress(MailboxError):
-        await service.sync(box)
-    page = int(callback_data.arg) if callback_data.arg.isdigit() else 1
-    await _render_inbox(call, db, box, page)
-
-
-@router.callback_query(BoxCB.filter(F.action == "refresh"))
-async def refresh_inbox(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
-    if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
-        return
-    fresh = 0
-    try:
-        fresh = len(await service.sync(box))
-    except MailboxError as exc:
-        await call.answer(f"{texts.toast(exc.code)} — showing what we have", show_alert=True)
-    else:
-        await call.answer(f"{fresh} new mail" if fresh else "No new mail")
-    await _render_inbox(call, db, box, 1)
-
-
-@router.callback_query(BoxCB.filter(F.action == "sync"))
-async def sync_box(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService, settings: Settings) -> None:
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
-    if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
-        return
-    try:
-        fresh = len(await service.sync(box))
-    except MailboxError as exc:
-        await call.answer(texts.toast(exc.code), show_alert=True)
-        return
-    await call.answer(f"{fresh} new mail" if fresh else "No new mail")
-    await _render_card(call, db, box, settings)
-
-
-@router.callback_query(BoxCB.filter(F.action == "message"))
-async def open_message(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
-    await call.answer()
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
-    if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
-        return
-    try:
-        detail = await service.detail(box, callback_data.arg)
-    except MailboxError as exc:
-        await common.edit(call, texts.error_text(exc.code), kbd.inbox_back(box["id"]))
-        return
-    await db.mark_message_read(box["id"], callback_data.arg)
-    await common.edit(
-        call,
-        texts.message_text(box, detail),
-        kbd.message_kb(box, callback_data.arg, detail.attachments),
-    )
-
-
-@router.callback_query(BoxCB.filter(F.action == "attachment"))
-async def send_attachment(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
-    if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
-        return
-    message_id, _, index_raw = callback_data.arg.partition(":")
-    await call.answer("Fetching the file")
-    try:
-        detail = await service.detail(box, message_id)
-        attachment = detail.attachments[int(index_raw)]
-        payload = await service.attachment(box, attachment.download_url)
-    except (MailboxError, ValueError, IndexError) as exc:
-        code = exc.code if isinstance(exc, MailboxError) else "not_found"
-        await call.answer(texts.toast(code), show_alert=True)
-        return
-    await call.bot.send_document(
-        call.from_user.id,
-        BufferedInputFile(payload, filename=safe_filename(attachment.filename)),
-        caption=f"{box['address']}",
-    )
-
-
-@router.callback_query(BoxCB.filter(F.action == "message_delete"))
-async def delete_message(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
-    if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
-        return
-    with suppress(MailboxError):
-        await service.delete_message(box, callback_data.arg)
-    await call.answer("Message deleted")
-    await _render_inbox(call, db, box, 1)
-
-
-@router.callback_query(BoxCB.filter(F.action == "notify"))
-async def toggle_box_notify(call: CallbackQuery, callback_data: BoxCB, db: Database, settings: Settings) -> None:
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
-    if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
-        return
-    await db.set_mailbox_notify(box["id"], not bool(box["notify"]))
-    fresh = await db.get_mailbox(box["id"]) or box
-    await call.answer("Alerts on for this inbox" if fresh["notify"] else "Alerts muted for this inbox")
-    await _render_card(call, db, fresh, settings)
-
-
-@router.callback_query(BoxCB.filter(F.action == "delete_ask"))
-async def ask_delete_box(call: CallbackQuery, callback_data: BoxCB, db: Database) -> None:
-    await call.answer()
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
-    if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
-        return
-    await common.edit(
-        call,
-        texts.confirm_delete_box(box),
-        kbd.confirm_kb(
-            BoxCB(action="delete_yes", box_id=box["id"]),
-            BoxCB(action="open", box_id=box["id"]),
+    choices = [
+        kbd.option(index, row["subject"] or "(no subject)") for index, row in enumerate(rows, 1)
+    ]
+    pager = (kbd.PAGE_PREV, kbd.PAGE_NEXT) if pages > 1 else ()
+    await _remember(db, user, screens.MAIL, screens.pack(box["id"], page))
+    await common.send(
+        message,
+        texts.inbox_text(box, rows, page, total, PER_PAGE, notice),
+        _dock(
+            settings,
+            user,
+            choices=choices,
+            pager=pager,
+            inbox=True,
+            alerts=bool(box["notify"]),
         ),
     )
 
 
-@router.callback_query(BoxCB.filter(F.action == "delete_yes"))
-async def delete_box(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
-    box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
+async def open_box(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    user: dict,
+    box: dict,
+    page: int = 1,
+) -> None:
+    with suppress(MailboxError):
+        await service.sync(box)
+    await mail_screen(message, db, settings, user, box, page)
+
+
+async def open_active(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    user: dict,
+) -> None:
+    box = await _box_for(db, user)
     if box is None:
-        await call.answer(_gone_alert(), show_alert=True)
+        boxes = await db.mailboxes_for(user["tg_id"])
+        box = boxes[0] if boxes else None
+    if box is None:
+        await list_screen(message, db, settings, user)
         return
-    await call.answer("Deleting")
-    await service.delete(box)
-    await common.edit(call, texts.deleted_text(box["address"]))
+    await open_box(message, db, service, settings, user, box)
+
+
+# --- creation -------------------------------------------------------------
+async def _create(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    user: dict,
+    *,
+    local: str | None = None,
+    domain: str | None = None,
+) -> None:
+    custom = local is not None
+    fresh = await db.get_user(user["tg_id"]) or user
+    if not economy.can_afford(fresh, custom):
+        await _fail(message, settings, user, "points", create=True)
+        return
+    with suppress(Exception):
+        await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+    note = await common.animate(message, texts.create_frames(custom), settings.motion_delay)
+    try:
+        box = await service.create(user=fresh, local=local, domain=domain)
+    except MailboxError as exc:
+        await common.finish(note, message, texts.error_text(exc.code), _dock(settings, user, create=True))
+        return
+    await _remember(db, user, screens.MAIL, screens.pack(box["id"], 1))
+    await common.finish(
+        note,
+        message,
+        texts.created_text(box),
+        _dock(settings, user, inbox=True, alerts=bool(box["notify"])),
+    )
+
+
+async def _ask_custom(
+    message: Message, db: Database, settings: Settings, user: dict, state: FSMContext
+) -> None:
+    fresh = await db.get_user(user["tg_id"]) or user
+    if economy.wallet(fresh) < economy.CUSTOM_COST:
+        await _fail(message, settings, user, "points", create=True)
+        return
+    await state.set_state(InboxFlow.waiting_local)
+    await _remember(db, user, screens.NEW)
+    await common.send(
+        message,
+        texts.custom_prompt(economy.wallet(fresh)),
+        _dock(settings, user, create=True),
+    )
+
+
+# --- taps: creation -------------------------------------------------------
+@router.message(Command("new"))
+@router.message(F.text == kbd.CREATE_RANDOM)
+async def random_inbox(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    db_user: dict,
+    state: FSMContext,
+) -> None:
+    await state.clear()
+    await _create(message, db, service, settings, db_user)
+
+
+@router.message(F.text == kbd.CREATE_CUSTOM)
+async def custom_inbox(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
+    await _ask_custom(message, db, settings, db_user, state)
+
+
+@router.message(InboxFlow.waiting_local, F.text)
+async def custom_name(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    db_user: dict,
+    state: FSMContext,
+) -> None:
+    if (message.text or "").strip() in kbd.NAV_LABELS:
+        return
+    local = normalise_local((message.text or "").strip())
+    if not validate_local(local):
+        await common.send(message, texts.error_text("address"), _dock(settings, db_user, create=True))
+        return
+    await state.clear()
+    try:
+        domains = await service.domains()
+    except MailboxError:
+        await _fail(message, settings, db_user, "unavailable", create=True)
+        return
+    await _remember(db, db_user, screens.DOMAIN, f"{local}|{','.join(domains)}")
+    choices = [kbd.option(index, domain) for index, domain in enumerate(domains, 1)]
+    await common.send(message, texts.domain_prompt(domains), _dock(settings, db_user, choices=choices))
+
+
+@router.message(screens.Screen(screens.DOMAIN), F.text.regexp(r"^\d{1,2}\.\s"))
+async def custom_domain(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    db_user: dict,
+) -> None:
+    local, _, raw = (db_user.get("screen_arg") or "").partition("|")
+    domains = [item for item in raw.split(",") if item]
+    index = screens.number(message.text)
+    if not local or not index or index > len(domains):
+        await common.send(message, texts.error_text("address"), _dock(settings, db_user, create=True))
+        return
+    await _create(message, db, service, settings, db_user, local=local, domain=domains[index - 1])
+
+
+# --- taps: inbox list -----------------------------------------------------
+@router.message(Command("list"))
+@router.message(Command("inbox"))
+@router.message(F.text == kbd.NAV_INBOXES)
+async def show_inboxes(
+    message: Message, db: Database, settings: Settings, db_user: dict, state: FSMContext
+) -> None:
+    await state.clear()
+    await list_screen(message, db, settings, db_user)
+
+
+@router.message(screens.Screen(screens.INBOXES), F.text.regexp(r"^\d{1,2}\.\s"))
+async def pick_inbox(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    db_user: dict,
+) -> None:
+    page = int("0" + (db_user.get("screen_arg") or "1")) or 1
+    boxes = await db.mailboxes_for(db_user["tg_id"])
+    window = boxes[(page - 1) * PER_PAGE : page * PER_PAGE]
+    index = screens.number(message.text)
+    if not index or index > len(window):
+        await list_screen(message, db, settings, db_user, page)
+        return
+    await open_box(message, db, service, settings, db_user, window[index - 1])
+
+
+# --- taps: one inbox ------------------------------------------------------
+@router.message(screens.Screen(*screens.BOX_SCREENS), F.text == kbd.BOX_SYNC)
+async def sync_inbox(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    db_user: dict,
+) -> None:
+    box = await _box_for(db, db_user)
+    if box is None:
+        await list_screen(message, db, settings, db_user)
+        return
+    try:
+        fresh = await service.sync(box)
+    except MailboxError as exc:
+        await mail_screen(message, db, settings, db_user, box, 1, texts.toast(exc.code))
+        return
+    notice = f"{len(fresh)} new mail arrived" if fresh else "Up to date — no new mail"
+    await mail_screen(message, db, settings, db_user, box, 1, notice)
+
+
+@router.message(screens.Screen(screens.MAIL, screens.MESSAGE), F.text.in_(ALERTS_LABELS))
+async def toggle_alerts(
+    message: Message, db: Database, settings: Settings, db_user: dict
+) -> None:
+    box = await _box_for(db, db_user)
+    if box is None:
+        await list_screen(message, db, settings, db_user)
+        return
+    wanted = ALERTS_LABELS[message.text or ""]
+    await db.set_mailbox_notify(box["id"], wanted)
+    box["notify"] = 1 if wanted else 0
+    await mail_screen(message, db, settings, db_user, box, 1)
+
+
+@router.message(screens.Screen(screens.MAIL, screens.MESSAGE), F.text == kbd.BOX_DELETE)
+async def ask_delete(message: Message, db: Database, settings: Settings, db_user: dict) -> None:
+    box = await _box_for(db, db_user)
+    if box is None:
+        await list_screen(message, db, settings, db_user)
+        return
+    if db_user.get("screen") == screens.MESSAGE:
+        msg_id = screens.split(db_user.get("screen_arg"), 2)[1]
+        row = await db.get_message(box["id"], msg_id)
+        if row is None:
+            await mail_screen(message, db, settings, db_user, box, 1)
+            return
+        await _remember(db, db_user, screens.CONFIRM, screens.pack("mail", box["id"], msg_id))
+        await common.send(
+            message,
+            texts.confirm_delete_mail(row.get("subject") or "", box["address"]),
+            _dock(settings, db_user, confirm=True),
+        )
+        return
+    await _remember(db, db_user, screens.CONFIRM, screens.pack("box", box["id"]))
+    await common.send(message, texts.confirm_delete_box(box), _dock(settings, db_user, confirm=True))
+
+
+@router.message(screens.Screen(screens.CONFIRM), F.text == kbd.CONFIRM_YES)
+async def confirm_delete(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    db_user: dict,
+) -> None:
+    kind, _, rest = (db_user.get("screen_arg") or "").partition(":")
+    box_id, _, msg_id = rest.partition(":")
+    box = await common.owned_box(db, int(box_id), db_user["tg_id"]) if box_id.isdigit() else None
+    if box is None:
+        await list_screen(message, db, settings, db_user)
+        return
+    if kind == "mail" and msg_id:
+        with suppress(MailboxError):
+            await service.delete_message(box, msg_id)
+        await mail_screen(message, db, settings, db_user, box, 1, "Mail deleted")
+        return
+    with suppress(MailboxError):
+        await service.delete(box)
+    await _remember(db, db_user, screens.INBOXES, "1")
+    await common.send(
+        message, texts.deleted_text(box["address"]), _dock(settings, db_user, create=True)
+    )
+
+
+@router.message(screens.Screen(screens.CONFIRM), F.text == kbd.CONFIRM_NO)
+async def cancel_delete(
+    message: Message,
+    db: Database,
+    settings: Settings,
+    db_user: dict,
+) -> None:
+    kind, _, rest = (db_user.get("screen_arg") or "").partition(":")
+    box_id = rest.split(":", 1)[0] if kind == "mail" else rest
+    box = await common.owned_box(db, int(box_id), db_user["tg_id"]) if box_id.isdigit() else None
+    if box is None:
+        await list_screen(message, db, settings, db_user)
+        return
+    await mail_screen(message, db, settings, db_user, box, 1)
+
+
+# --- taps: one mail -------------------------------------------------------
+@router.message(screens.Screen(screens.MAIL), F.text.regexp(r"^\d{1,2}\.\s"))
+async def pick_mail(
+    message: Message,
+    db: Database,
+    service: MailboxService,
+    settings: Settings,
+    db_user: dict,
+) -> None:
+    box = await _box_for(db, db_user)
+    if box is None:
+        await list_screen(message, db, settings, db_user)
+        return
+    page = int(screens.split(db_user.get("screen_arg"), 2)[1] or 1)
+    rows = await db.messages_for(box["id"], PER_PAGE, (page - 1) * PER_PAGE)
+    index = screens.number(message.text)
+    if not index or index > len(rows):
+        await mail_screen(message, db, settings, db_user, box, page)
+        return
+    row = rows[index - 1]
+    try:
+        detail = await service.detail(box, row["msg_id"])
+    except MailboxError as exc:
+        await mail_screen(message, db, settings, db_user, box, page, texts.toast(exc.code))
+        return
+    await db.mark_message_read(box["id"], row["msg_id"])
+    await _remember(db, db_user, screens.MESSAGE, screens.pack(box["id"], row["msg_id"]))
+    await common.send(
+        message,
+        texts.message_text(box, detail),
+        _dock(settings, db_user, inbox=True, alerts=bool(box["notify"])),
+    )
+    await _send_files(message, service, box, detail)
+
+
+async def _send_files(message: Message, service: MailboxService, box: dict, detail) -> None:
+    """Attachments ride along with the mail: there is no button left to press."""
+    for item in detail.attachments[:4]:
+        try:
+            payload = await service.attachment(box, item.download_url)
+        except MailboxError:
+            return
+        with suppress(Exception):
+            await message.answer_document(
+                BufferedInputFile(payload, filename=safe_filename(item.filename)),
+                caption=truncate(f"{box['address']} · {item.filename}", 200),
+            )
+
+
+@router.message(screens.Screen(screens.INBOXES, screens.MAIL), F.text.in_(kbd.PAGE_LABELS))
+async def turn_page(
+    message: Message,
+    db: Database,
+    settings: Settings,
+    db_user: dict,
+) -> None:
+    forward = message.text == kbd.PAGE_NEXT
+    step = 1 if forward else -1
+    if db_user.get("screen") == screens.INBOXES:
+        page = int("0" + (db_user.get("screen_arg") or "1")) or 1
+        await list_screen(message, db, settings, db_user, page + step)
+        return
+    box = await _box_for(db, db_user)
+    if box is None:
+        await list_screen(message, db, settings, db_user)
+        return
+    page = int(screens.split(db_user.get("screen_arg"), 2)[1] or 1)
+    await mail_screen(message, db, settings, db_user, box, page + step)
+
+
+@router.message(Command("delete"))
+async def delete_command(message: Message, db: Database, settings: Settings, db_user: dict) -> None:
+    await ask_delete(message, db, settings, db_user)

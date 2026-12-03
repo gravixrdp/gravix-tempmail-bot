@@ -207,7 +207,7 @@ def settings_text(user: dict[str, Any]) -> str:
             ),
             d.kv("Telegram id", str(user["tg_id"]), mono_value=True),
             d.rule(),
-            d.footer("Every inbox expires on its own; alerts only tell you mail arrived."),
+            d.footer("Alerts are a switch below; every inbox still expires on its own."),
         )
     )
 
@@ -284,20 +284,22 @@ def created_text(box: dict[str, Any]) -> str:
                 f"{d.mono(d.meter(left, total, 10))}\n"
                 f"{d.footer(f'Expires {expires}')}"
             ),
-            d.footer("First mail lands here. Copy the address, then open the inbox."),
+            d.footer("First mail lands here. Tap the address above to copy it."),
         )
     )
 
 
 def domain_prompt(domains: Sequence[str]) -> str:
-    listing = "\n".join(f"{d.glyph('bullet')} {d.mono(domain)}" for domain in domains)
+    listing = "\n".join(
+        f"{d.MUTED[0]}{index}.{d.MUTED[1]} {d.mono(domain)}" for index, domain in enumerate(domains, 1)
+    )
     return d.joined(
         (
             f"{d.glyph('inbox')} {d.label('Pick a domain')}",
             d.rule(),
             listing,
             d.footer(
-                f"Your name goes in front of the @ — the inbox costs {economy.CUSTOM_COST} points."
+                f"Tap a number below {d.SEP} your name goes in front of the @ {d.SEP} {economy.CUSTOM_COST} points"
             ),
         )
     )
@@ -309,7 +311,21 @@ def confirm_delete_box(box: dict[str, Any]) -> str:
             f"{d.glyph('trash')} {d.label('Delete this inbox?')}",
             d.rule(),
             d.mono(box["address"]),
-            d.footer("The address and every mail in it are gone for good. Points are not refunded."),
+            d.footer(
+                "Tap ✓ below to confirm — the address and every mail in it are gone for good."
+            ),
+        )
+    )
+
+
+def confirm_delete_mail(subject: str, address: str) -> str:
+    return d.joined(
+        (
+            f"{d.glyph('trash')} {d.label('Delete this mail?')}",
+            d.rule(),
+            f"<b>{d.esc(truncate(subject or '(no subject)', 70))}</b>",
+            d.mono(address),
+            d.footer("It leaves this inbox only — nothing happens to your account."),
         )
     )
 
@@ -359,6 +375,7 @@ def inbox_text(
     page: int,
     total: int,
     per_page: int,
+    notice: str = "",
 ) -> str:
     if not messages:
         body = d.quote(
@@ -367,28 +384,31 @@ def inbox_text(
         )
     else:
         rows = []
-        for item in messages:
+        for index, item in enumerate(messages, 1):
             dot = _status_dot(not item["is_read"])
             sender = item.get("sender_name") or item.get("sender") or "unknown"
             clip = f" {d.glyph('attachment')}" if item.get("has_attachments") else ""
             rows.append(
-                f"{dot} <b>{d.esc(truncate(item.get('subject') or '(no subject)', 52))}</b>{clip}\n"
+                f"{dot} {d.MUTED[0]}{index}.{d.MUTED[1]} <b>{d.esc(truncate(item.get('subject') or '(no subject)', 52))}</b>{clip}\n"
                 f"   {d.MUTED[0]}{d.esc(truncate(sender, 28))} {d.SEP} {human_ago(item.get('received_at'))}{d.MUTED[1]}"
             )
         body = "\n\n".join(rows)
     pages = max(1, (total + per_page - 1) // per_page)
     left, full = economy.left_fraction(box.get("expires_at"))
-    return d.joined(
-        (
-            f"{d.glyph('inbox')} {d.label('Inbox')} {d.SEP} {d.clock(economy.left_label(box.get('expires_at')))}",
-            d.mono(box["address"]),
-            d.mono(d.meter(left, full, 12)),
-            d.rule(),
-            body,
-            d.rule(),
-            d.footer(f"Page {page}/{pages} {d.SEP} {total} mail {d.SEP} tap one to read it"),
-        )
-    )
+    parts = [
+        f"{d.glyph('inbox')} {d.label('Inbox')} {d.SEP} {d.clock(economy.left_label(box.get('expires_at')))}",
+        d.mono(box["address"]),
+        d.mono(d.meter(left, full, 12)),
+    ]
+    if notice:
+        parts += [d.rule(), f"{d.MUTED[0]}{d.esc(notice)}{d.MUTED[1]}"]
+    parts += [
+        d.rule(),
+        body,
+        d.rule(),
+        d.footer(f"Page {page}/{pages} {d.SEP} {total} mail {d.SEP} tap a number below to read"),
+    ]
+    return d.joined(parts)
 
 
 def message_text(box: dict[str, Any], detail: MessageDetail) -> str:
@@ -424,7 +444,7 @@ def new_mail_alert(box: dict[str, Any], item: MessageSummary) -> str:
             d.rule(),
             f"<b>{d.esc(truncate(item.subject or '(no subject)', 70))}</b>\n{d.MUTED[0]}{d.esc(sender)}{d.MUTED[1]}",
             d.quote(d.esc(intro)),
-            d.footer(f"→ {box['address']}"),
+            d.footer(f"→ {box['address']} {d.SEP} tap ✉ Inbox below to read it"),
         )
     )
 
@@ -524,6 +544,17 @@ def toast(code: str) -> str:
     return title
 
 
+def fallback_text() -> str:
+    return d.joined(
+        (
+            f"{d.glyph('brand')} {d.label('Everything is in the keyboard')}",
+            d.rule(),
+            "This bot has no buttons under the cards — every action is a key below it.",
+            d.footer("Pick a row: Home, New inbox, Inboxes, Settings, Premium, Refer, Help."),
+        )
+    )
+
+
 # --- admin ---------------------------------------------------------------
 def admin_home(stats: dict[str, int], maintenance: bool, admin_username: str = "") -> str:
     mode = "maintenance" if maintenance else "live"
@@ -592,13 +623,56 @@ def admin_events(events: Sequence[dict[str, Any]]) -> str:
     return d.joined((f"{d.glyph('stats')} {d.label('Event log')}", d.rule(), "\n\n".join(lines)))
 
 
-def find_user_prompt() -> str:
+def admin_users(
+    users: Sequence[dict[str, Any]], page: int, pages: int, total: int
+) -> str:
+    if not users:
+        return d.joined((f"{d.glyph('admin')} {d.label('Users')}", d.rule(), "No user has started the bot yet."))
+    lines = []
+    for index, user in enumerate(users, 1):
+        name = d.esc(truncate(user["first_name"] or "unknown", 26))
+        handle = f"@{d.esc(user['username'])}" if user.get("username") else "no username"
+        flags = []
+        if user["is_premium"]:
+            flags.append("premium")
+        if user["is_banned"]:
+            flags.append("banned")
+        tail = f" {d.SEP} {' '.join(flags)}" if flags else ""
+        lines.append(
+            f"{d.MUTED[0]}{index}.{d.MUTED[1]} <b>{name}</b> {d.MUTED[0]}{handle}{d.MUTED[1]}\n"
+            f"   {d.mono(str(user['tg_id']))} {d.SEP} {d.glyph('points')} {user['points']} pts{tail}"
+        )
     return d.joined(
         (
-            f"{d.glyph('shield')} {d.label('Find a user')}",
+            f"{d.glyph('admin')} {d.label('Users')} {d.SEP} {d.MUTED[0]}{total} total · page {page}/{pages}{d.MUTED[1]}",
             d.rule(),
-            "Send the Telegram id to inspect it.",
-            d.mono("e.g. 5610858626"),
+            "\n\n".join(lines),
+            d.rule(),
+            d.footer("Tap a number below for that user's card, points and ban."),
+        )
+    )
+
+
+def grant_prompt() -> str:
+    return d.joined(
+        (
+            f"{d.glyph('points')} {d.label('How many points?')}",
+            d.rule(),
+            "Send a whole number, 1 to 1000. It lands in the wallet straight away.",
+            d.mono("e.g.  5"),
+            d.footer("Tap ▦ Users below to pick a different person first."),
+        )
+    )
+
+
+def points_granted(user: dict[str, Any], amount: int, wallet: int) -> str:
+    name = d.esc(truncate(user["first_name"] or "this user", 40))
+    return d.joined(
+        (
+            f"{d.glyph('check')} {d.label(f'{amount:+d} point')} {d.SEP} {name}",
+            d.rule(),
+            f"Wallet is now <b>{wallet} pts</b>.",
+            d.footer("Give more with the ✚ buttons below, or pick another user."),
         )
     )
 
@@ -621,7 +695,7 @@ def broadcast_preview(body: str, recipients: int) -> str:
             d.rule(),
             body,
             d.rule(),
-            d.footer("Confirm to send, cancel to throw it away."),
+            d.footer("Tap ✓ Yes, go ahead below to send it — ✕ Cancel throws it away."),
         )
     )
 
@@ -642,26 +716,29 @@ def no_mailboxes() -> str:
             f"{d.glyph('inbox')} {d.label('No inboxes yet')}",
             d.rule(),
             f"Create your first one — {economy.RANDOM_COST} point, and the clock starts at once.",
+            d.footer("Use ✚ New inbox in the keyboard below to start one."),
         )
     )
 
 
-def box_list(boxes: Sequence[dict[str, Any]], unread_map: dict[int, int]) -> str:
+def box_list(
+    boxes: Sequence[dict[str, Any]], unread_map: dict[int, int], page: int = 1, pages: int = 1
+) -> str:
     lines = []
-    for box in boxes:
+    for index, box in enumerate(boxes, 1):
         unread = unread_map.get(box["id"], 0)
         dot = d.glyph("live") if unread else d.glyph("idle")
         lines.append(
-            f"{dot} {d.mono(box['address'])}\n"
+            f"{dot} {d.MUTED[0]}{index}.{d.MUTED[1]} {d.mono(box['address'])}\n"
             f"   {d.MUTED[0]}{unread} unread {d.SEP} {d.clock(economy.left_label(box.get('expires_at')))}{d.MUTED[1]}"
         )
     return d.joined(
         (
-            f"{d.glyph('inbox')} {d.label('Your inboxes')} {d.SEP} {d.MUTED[0]}{len(boxes)}{d.MUTED[1]}",
+            f"{d.glyph('inbox')} {d.label('Your inboxes')} {d.SEP} {d.MUTED[0]}{len(boxes)} {d.MUTED[1]}",
             d.rule(),
             "\n\n".join(lines),
             d.rule(),
-            d.footer("Tap one to open it."),
+            d.footer(f"Page {page}/{pages} {d.SEP} tap an address below to open it"),
         )
     )
 

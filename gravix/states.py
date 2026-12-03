@@ -5,11 +5,8 @@ from aiogram.fsm.state import State, StatesGroup
 
 class InboxFlow(StatesGroup):
     waiting_local = State()
-    choosing_domain = State()
 
 
 class AdminFlow(StatesGroup):
+    grant_amount = State()
     broadcast_text = State()
-    broadcast_preview = State()
-    find_user = State()
-    ban_reason = State()

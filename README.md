@@ -28,16 +28,18 @@ The bot is a dark command surface with one warm accent and no decoration that do
 
 ## What it does
 
+Every control lives in the persistent keyboard at the bottom of the chat — no card carries buttons any more, and a tap is a plain label ("↻ Sync", "3.", "✚5 pts") that the bot reads against the screen it has stored for that user.
+
 - **Instant inbox** — one tap creates a real `something@domain` address on the preferred provider and charges 1 point.
-- **Custom address** — pick the local part yourself and choose the domain from the provider's active list; charges 5 points.
+- **Custom address** — send the local part, then tap the domain you want from a numbered list; charges 5 points.
 - **Inbox view** — sender, subject, unread badge, paged message list, readable message view (HTML mail is converted to clean text, links keep their targets), and a live countdown.
-- **Attachments** — download buttons that hand the file straight from the provider.
+- **Attachments** — files arrive with the mail itself, so there is nothing extra to press.
 - **Live alerts** — a background poller (default 45 s) pushes a formatted alert to every user whenever new mail arrives; per-user toggle in Settings.
-- **Copy address** — native Telegram copy-text button, no manual selecting.
+- **Copy address** — the address is monospaced, so one tap on it copies it in Telegram.
 - **Wallet** — balance, earned/spent totals, prices and recent activity.
 - **Refer & earn** — one point per friend, credited the moment they open the bot.
 - **Expiry** — a sweep runs before every update and each poll, so an expired inbox disappears from lists, stops alerting and cannot be opened.
-- **Admin console** — stats with points held, find a user (premium on/off, ban/unban, wallet), broadcast with preview, maintenance mode, event log, and a design gallery of all 18 screen states.
+- **Admin console** — stats with points held, the full user list straight away (name, id, wallet, page by page), a card per user with `✚1 / ✚5 / ✚10 / ✎ Custom` points, premium and ban, broadcast with preview, maintenance mode, event log, and a design gallery of all 18 screen states.
 - **Guardrails** — per-user throttle, admin-only commands, banned-user check, rate-limit and outage errors translated into friendly copy, provider failover on 429/5xx.
 
 ## Commands
@@ -46,7 +48,10 @@ The bot is a dark command surface with one warm accent and no decoration that do
 | --- | --- |
 | `/start` | Branded welcome with the wallet, the pitch and the fixed keyboard |
 | `/new` | Create a random inbox (animated) |
-| `/menu` | Dashboard — the wallet, live inboxes and their clocks |
+| `/inbox` | Open the active inbox |
+| `/points` | Wallet, prices and recent activity |
+| `/refer` | Invite link and referral credit |
+| `/settings` | Alerts toggle and plan |
 | `/help` | How the wallet works, prices, expiry, privacy |
 | `/admin` | Admin console (admin ids only) |
 
@@ -91,7 +96,7 @@ gravix/db.py              SQLite schema + queries (users, boxes, points ledger, 
 gravix/providers.py       mail.tm / maildrop / mail.gw clients, parsing, pool with failover
 gravix/services.py        use cases: create (charged), list, refresh, read, delete, stats
 gravix/handlers/          start, mailbox, admin, fallback routers
-gravix/keyboards.py       persistent bottom dock + inline keyboards with prices
+gravix/keyboards.py       one persistent bottom dock: navigation, choices, actions
 gravix/design.py          Obsidian Vault tokens: glyphs, weights, rules, panels
 gravix/texts.py           all user-facing copy, English, escaped, one place
 gravix/notifier.py        background poll loop + expiry sweep
