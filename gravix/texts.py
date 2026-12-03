@@ -1,112 +1,144 @@
 """All user facing copy for GRAVIX Mail.
 
 Screens are pure functions of their data, so a state can be rendered in a test
-or in the /design gallery without touching Telegram.
+or in the /design gallery without touching Telegram. Every number comes from
+``gravix.economy``: three starting points, one for a random inbox, five for a
+name you choose, four hours of life, one point per referral.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 from collections.abc import Sequence
 from typing import Any
 
 from . import design as d
+from . import economy
 from .providers import MessageDetail, MessageSummary
-from .utils import format_time, human_ago, human_size, truncate
+from .utils import format_time, html_to_text, human_ago, human_size, truncate
 
-BRAND_WORD = "GRAVIX Mail"
+SPIN = ("◐", "◓", "◑", "◒")
 
 
 def _status_dot(on: bool) -> str:
     return d.glyph("live") if on else d.glyph("idle")
 
 
-# --- entry ---------------------------------------------------------------
-def welcome(first_name: str, free_limit: int, interval: int) -> str:
-    name = first_name or "there"
-    steps = "\n".join(
+def _expiry_line(box: dict[str, Any]) -> str:
+    left = economy.left_label(box.get("expires_at"))
+    return f"{d.clock(left)} {d.MUTED[0]}left{d.MUTED[1]}"
+
+
+def _price_line() -> str:
+    return d.stat_row(
         (
-            d.bullet(f"{d.label('Create')} a disposable inbox"),
-            d.bullet(f"{d.label('Watch')} mail land here by itself"),
-            d.bullet(f"{d.label('Leave')} — nothing to clean up"),
+            (economy.RANDOM_COST, "pt random"),
+            (economy.CUSTOM_COST, "pts custom"),
+            (f"{economy.TTL_HOURS}h", "life"),
         )
     )
-    plan = "1 inbox" if free_limit == 1 else f"{free_limit} inboxes"
+
+
+# --- entry ---------------------------------------------------------------
+def welcome(first_name: str, points: int, interval: int) -> str:
+    name = d.esc(first_name or "there")
     return d.joined(
         (
-            d.wordmark(BRAND_WORD),
-            d.quote(
-                f"Hey <b>{d.esc(name)}</b> — a real inbox in one tap. Catch OTPs and confirmations "
-                "without handing your own address to anyone."
-            ),
-            steps,
+            d.eyebrow(),
+            d.wordmark("GRAVIX"),
+            d.headline("Inboxes that vanish on schedule."),
+            f"{d.MUTED[0]}Welcome, {name}. One point starts a random inbox; five buy the name you want.{d.MUTED[1]}",
             d.rule(),
-            d.footer(f"{plan} free {d.SEP} checks every {interval}s {d.SEP} no sign-up"),
+            d.stat_row(
+                (
+                    (f"{d.glyph('points')} {points}", "points"),
+                    (f"{d.glyph('clock')} {economy.TTL_HOURS}h", "per inbox"),
+                    (f"{d.glyph('mail')} {interval}s", "alert speed"),
+                )
+            ),
+            d.quote(
+                f"{d.label('How it works')}\n"
+                f"{d.bullet(f'A random inbox costs {economy.RANDOM_COST} point.')}\n"
+                f"{d.bullet(f'A name you choose costs {economy.CUSTOM_COST} points.')}\n"
+                f"{d.bullet(f'Every address self-destructs after {economy.TTL_HOURS} hours.')}\n"
+                f"{d.bullet('Refer a friend and earn 1 point back.')}"
+            ),
+            d.footer("Tap New inbox below — nothing else needed."),
         )
     )
 
 
 def home(user: dict[str, Any], boxes: Sequence[dict[str, Any]], unread: int) -> str:
-    limit = f"{len(boxes)}/{user['_limit']}" if "_limit" in user else str(len(boxes))
-    plan = d.glyph("premium") + " premium" if user["is_premium"] else "free plan"
-    blocks = [
-        f"{d.wordmark(BRAND_WORD)} {d.SEP} {d.MUTED[0]}dashboard{d.MUTED[1]}",
-        d.rule(),
-        d.stat_row(
-            (
-                (f"{_status_dot(bool(boxes))} {limit}", "inboxes"),
-                (f"{_status_dot(unread > 0)} {unread}", "unread"),
-                (plan, "plan"),
-            )
-        ),
-    ]
-    if boxes:
-        lines = []
-        for box in boxes[:3]:
-            lines.append(
-                f"{d.glyph('bullet')} {d.mono(box['address'])}  {d.MUTED[0]}{human_ago(box['created_at'])}{d.MUTED[1]}"
-            )
-        blocks.append("\n".join(lines))
-    else:
-        blocks.append(d.footer("No inbox yet — create one in a single tap."))
-    blocks.append(d.footer("Your inboxes are disposable: delete one and it is gone."))
-    return d.joined(blocks)
+    points = economy.wallet(user)
+    active = len(boxes)
+    lines: list[str] = []
+    for box in boxes[:3]:
+        dot = _status_dot(bool(unread))
+        left, total = economy.left_fraction(box.get("expires_at"))
+        lines.append(
+            f"{dot} {d.mono(box['address'])}\n"
+            f"   {d.clock(economy.left_label(box.get('expires_at')))} "
+            f"{d.mono(d.meter(left, total, 8))} {d.MUTED[0]}→ archive{d.MUTED[1]}"
+        )
+    body = "\n\n".join(lines) if lines else d.footer("Nothing open right now.")
+    if active > 3:
+        body += f"\n\n{d.footer(f'+{active - 3} more in Inboxes')}"
+    return d.joined(
+        (
+            d.eyebrow(),
+            d.stat_row(
+                (
+                    (f"{d.glyph('points')} {points}", "points"),
+                    (f"{d.glyph('inbox')} {active}", "live"),
+                    (f"{d.glyph('mail')} {unread}", "unread"),
+                )
+            ),
+            d.rule(),
+            d.section("Live inboxes"),
+            body,
+            d.rule(),
+            d.footer(
+                f"Random inbox {economy.RANDOM_COST} pt {d.SEP} your own name {economy.CUSTOM_COST} pts {d.SEP} both live {economy.TTL_HOURS}h"
+            ),
+        )
+    )
 
 
 def help_text(
-    free_limit: int, premium_limit: int, interval: int, admin_username: str = ""
+    random_cost: int = economy.RANDOM_COST,
+    custom_cost: int = economy.CUSTOM_COST,
+    ttl_hours: int = economy.TTL_HOURS,
+    interval: int = 45,
+    admin_username: str = "",
 ) -> str:
-    contact = f"Need help? Message @{admin_username}." if admin_username else "Need help? Message the admin."
-    plan = "1 live inbox" if free_limit == 1 else f"{free_limit} live inboxes"
+    support = (
+        f"Questions: @{admin_username}"
+        if admin_username
+        else "Questions: tap Premium to reach the admin."
+    )
     return d.joined(
         (
-            f"{d.glyph('mail')} {d.label('How GRAVIX works')}",
+            f"{d.glyph('shield')} {d.label('How GRAVIX works')}",
             d.rule(),
-            d.bullet("Create an inbox — random or pick your own name"),
-            d.bullet("Paste the address anywhere a mail is expected"),
-            d.bullet(f"The bot checks every {interval}s and pings you on new mail"),
-            d.bullet("Read, download attachments, then delete the inbox"),
-            d.bullet(f"{d.glyph('gift')} Invite friends from <b>Refer</b> and earn +1 inbox each"),
+            d.bullet(f"A random inbox costs <b>{random_cost} point</b>."),
+            d.bullet(f"A name you pick costs <b>{custom_cost} points</b>."),
+            d.bullet(f"Every inbox self-destructs <b>{ttl_hours} hours</b> after creation."),
+            d.bullet("Mail alerts arrive within seconds; the countdown keeps running."),
+            d.bullet("Refer a friend: they join, you earn <b>1 point</b>."),
             d.rule(),
             d.quote(
-                f"Free plan: <b>{plan}</b>. Premium: <b>{premium_limit}</b>. "
-                "Anyone holding an address can see its mail, so treat it as public."
+                f"{d.label('Frequently asked')}\n"
+                f"{d.MUTED[0]}Why did my address stop?{d.MUTED[1]} The {ttl_hours}-hour clock ran out; expired inboxes cannot be reopened.\n"
+                f"{d.MUTED[0]}Can I keep a name?{d.MUTED[1]} Only for {ttl_hours} hours. GRAVIX keeps nothing after that."
             ),
-            d.footer(contact),
+            d.footer(f"Alerts every {interval}s {d.SEP} {support}"),
         )
     )
 
 
-def premium_text(free_limit: int, premium_limit: int, admin_username: str = "") -> str:
-    rows = "\n".join(
-        (
-            d.kv("Live inboxes", f"{free_limit} → {premium_limit}"),
-            d.kv("Random names", "unlimited"),
-            d.kv("Custom names", "unlimited"),
-            d.kv("New mail alerts", "instant"),
-        )
-    )
-    ask = (
-        f"Message @{admin_username} to switch your account on — it is one tap on their side."
+def premium_text(admin_username: str = "") -> str:
+    contact = (
+        f"Ask @{admin_username} to switch premium on — it is one tap on their side."
         if admin_username
         else "Ask the admin to switch your account on — it is one tap on their side."
     )
@@ -114,134 +146,152 @@ def premium_text(free_limit: int, premium_limit: int, admin_username: str = "") 
         (
             f"{d.glyph('premium')} {d.label('GRAVIX Premium')}",
             d.rule(),
-            rows,
-            d.quote("Not ready to pay? Every friend you invite adds a free inbox slot."),
-            d.quote(ask),
+            "A quieter surface for people who live in their inbox: the same wallet, the same clock, a premium badge next to your name.",
+            d.quote(
+                f"{d.glyph('check')} Priority alerts\n"
+                f"{d.glyph('check')} Premium badge\n"
+                f"{d.glyph('check')} Early access to new domains"
+            ),
+            d.footer(contact),
+        )
+    )
+
+
+def wallet_text(user: dict[str, Any], history: Sequence[dict[str, Any]] = ()) -> str:
+    points = economy.wallet(user)
+    earned = int(user.get("points_earned") or 0)
+    spent = int(user.get("points_spent") or 0)
+    rows = [
+        f"{d.glyph('earn')} {d.esc(item.get('detail') or 'earned')} {d.MUTED[0]}{human_ago(item.get('created_at'))}{d.MUTED[1]}"
+        for item in history
+    ]
+    activity = "\n".join(rows) if rows else d.footer("No movement yet.")
+    return d.joined(
+        (
+            d.eyebrow(),
+            f"{d.glyph('points')} {d.label('Points wallet')}",
+            d.rule(),
+            d.stat_row(((points, "balance"), (f"+{earned}", "earned"), (f"-{spent}", "spent"))),
+            d.rule(),
+            d.section("Prices"),
+            d.kv("Random inbox", f"{economy.RANDOM_COST} pt"),
+            d.kv("Your own name", f"{economy.CUSTOM_COST} pts"),
+            d.rule(),
+            d.section("Recent activity"),
+            activity,
+            d.footer("Earn points by inviting friends — 1 point for every person who joins."),
         )
     )
 
 
 def settings_text(user: dict[str, Any]) -> str:
     alerts = "on" if user["notify"] else "off"
-    bonus = int(user.get("referral_bonus") or 0)
+    plan = "premium" if user["is_premium"] else "standard"
     return d.joined(
         (
             f"{d.glyph('settings')} {d.label('Settings')}",
             d.rule(),
-            d.kv("New mail alerts", alerts),
-            d.kv("Plan", "premium" if user["is_premium"] else "free"),
-            d.kv("Bonus inboxes", f"+{bonus}" if bonus else "none yet"),
-            d.kv("Joined", format_time(user["created_at"])),
+            d.stat_row(
+                (
+                    (f"{d.glyph('points')} {economy.wallet(user)}", "points"),
+                    (f"{alerts}", "alerts"),
+                    (f"{plan}", "plan"),
+                )
+            ),
+            d.kv("Telegram id", str(user["tg_id"]), mono_value=True),
             d.rule(),
-            d.footer("Alerts apply to every inbox unless you mute one."),
+            d.footer("Every inbox expires on its own; alerts only tell you mail arrived."),
         )
     )
 
 
-def refer_text(
-    link: str, invited: int, bonus: int, bonus_per_referral: int, free_limit: int
-) -> str:
+def refer_text(link: str, invited: int, bonus: int, per_referral: int) -> str:
     return d.joined(
         (
-            f"{d.glyph('gift')} {d.label('Refer & Earn')}",
+            f"{d.glyph('gift')} {d.label('Refer & earn')}",
             d.rule(),
-            f"Send your invite link to a friend. Every new account that joins with it "
-            f"adds <b>+{bonus_per_referral}</b> inbox{'s' if bonus_per_referral != 1 else ''} to your plan.",
-            d.mono(link),
-            d.stat_row(((invited, "friends joined"), (bonus, "bonus inboxes"))),
-            d.rule(),
-            d.quote(
-                "Free plan starts at "
-                + ("1 inbox" if free_limit == 1 else f"{free_limit} inboxes")
-                + " and bonus slots never expire."
-            ),
-            d.footer("One bonus per friend — only new accounts count."),
+            f"Send this link. When a friend starts the bot, you earn <b>{per_referral} point</b> — one per person, no cap.",
+            d.quote(f"{d.label('Your link')}\n{d.mono(link)}"),
+            d.stat_row(((f"{invited}", "friends joined"), (f"+{bonus}", "points earned"))),
+            d.footer("Points land the moment they open the bot."),
         )
     )
 
 
 def referral_credit(first_name: str, amount: int) -> str:
-    who = d.esc(first_name) if first_name else "Someone"
+    name = d.esc(truncate(first_name or "A friend", 40))
     return d.joined(
         (
-            f"{d.glyph('gift')} {d.label('New referral')}",
+            f"{d.glyph('earn')} {d.label(f'+{amount} point')}",
             d.rule(),
-            f"<b>{who}</b> joined with your invite link.",
-            d.kv("Bonus", f"+{amount} inbox{'s' if amount != 1 else ''}"),
-            d.footer("Open New inbox to use the extra slot."),
+            f"{name} joined from your link. The point is already in your wallet.",
+            d.footer("Open Refer & earn to invite the next one."),
         )
     )
 
 
-# --- mailboxes -----------------------------------------------------------
-def created_text(box: dict[str, Any]) -> str:
+# --- inbox flow ----------------------------------------------------------
+def new_inbox_prompt(
+    points: int = economy.SIGNUP_POINTS,
+    random_cost: int = economy.RANDOM_COST,
+    custom_cost: int = economy.CUSTOM_COST,
+) -> str:
     return d.joined(
         (
+            d.eyebrow(),
+            f"{d.glyph('inbox')} {d.label('Create an inbox')}",
+            d.rule(),
+            d.quote(
+                f"<b>Random</b> {d.MUTED[0]}· {random_cost} point{d.MUTED[1]}\n"
+                f"<b>Your own name</b> {d.MUTED[0]}· {custom_cost} points{d.MUTED[1]}"
+            ),
+            d.stat_row(((f"{d.glyph('points')} {points}", "in your wallet"), (f"{economy.TTL_HOURS}h", "life"))),
+            d.footer("Both options start the same four-hour clock."),
+        )
+    )
+
+
+def custom_prompt(points: int = economy.SIGNUP_POINTS, cost: int = economy.CUSTOM_COST) -> str:
+    return d.joined(
+        (
+            f"{d.glyph('pen')} {d.label('Your own name')} {d.SEP} {d.MUTED[0]}{cost} points{d.MUTED[1]}",
+            d.rule(),
+            "Send the part before the @ — lowercase letters, digits, dots, hyphens.",
+            d.mono("e.g.  ankit.mail"),
+            d.footer(f"Wallet: {points} pts {d.SEP} you can cancel any time before sending."),
+        )
+    )
+
+
+def created_text(box: dict[str, Any]) -> str:
+    left, total = economy.left_fraction(box.get("expires_at"))
+    expires = format_time(box["expires_at"]) if box.get("expires_at") else "in four hours"
+    return d.joined(
+        (
+            d.eyebrow(),
             f"{d.glyph('check')} {d.label('Inbox ready')}",
             d.rule(),
             d.mono(box["address"]),
-            d.stat_row(
-                (
-                    (d.glyph("live"), "active"),
-                    (d.glyph("clock"), format_time(box["created_at"])),
-                )
+            d.quote(
+                f"{d.clock(economy.left_label(box.get('expires_at')))} {d.MUTED[0]}left{d.MUTED[1]}\n"
+                f"{d.mono(d.meter(left, total, 10))}\n"
+                f"{d.footer(f'Expires {expires}')}"
             ),
-            d.quote("Paste this address anywhere. The first mail usually lands within seconds."),
-            d.footer("Tap the address button to copy it."),
-        )
-    )
-
-
-def mailbox_card(box: dict[str, Any], unread: int, total: int, interval: int) -> str:
-    return d.joined(
-        (
-            f"{d.glyph('inbox')} {d.label('Inbox')} {d.SEP} {d.MUTED[0]}{_status_dot(True)} live{d.MUTED[1]}",
-            d.rule(),
-            d.mono(box["address"]),
-            d.stat_row(
-                (
-                    (f"{_status_dot(True)} live", "status"),
-                    (f"{_status_dot(unread > 0)} {unread}", "unread"),
-                    (f"{d.glyph('stats')} {total}", "total"),
-                )
-            ),
-            d.footer(
-                f"Created {format_time(box['created_at'])} {d.SEP} refreshed {human_ago(box['last_checked'])} {d.SEP} auto-checks every {interval}s"
-            ),
+            d.footer("First mail lands here. Copy the address, then open the inbox."),
         )
     )
 
 
 def domain_prompt(domains: Sequence[str]) -> str:
+    listing = "\n".join(f"{d.glyph('bullet')} {d.mono(domain)}" for domain in domains)
     return d.joined(
         (
-            f"{d.glyph('bolt')} {d.label('Pick a domain')}",
+            f"{d.glyph('inbox')} {d.label('Pick a domain')}",
             d.rule(),
-            "\n".join(d.bullet(d.mono(name)) for name in domains),
-            d.footer("The fastest domains available right now."),
-        )
-    )
-
-
-def new_inbox_prompt() -> str:
-    return d.joined(
-        (
-            f"{d.glyph('plus')} {d.label('New inbox')}",
-            d.rule(),
-            "A random address is live in one tap. Pick your own name if you want one people can read.",
-            d.footer("Both stay in the same place in your list."),
-        )
-    )
-
-
-def custom_prompt() -> str:
-    return d.joined(
-        (
-            f"{d.glyph('plus')} {d.label('Your own name')}",
-            d.rule(),
-            "Send the part before the @ — lowercase letters, digits, dots, hyphens.",
-            d.mono("e.g.  ankit.mail"),
-            d.footer("3-30 characters. You pick the domain next."),
+            listing,
+            d.footer(
+                f"Your name goes in front of the @ — the inbox costs {economy.CUSTOM_COST} points."
+            ),
         )
     )
 
@@ -252,7 +302,7 @@ def confirm_delete_box(box: dict[str, Any]) -> str:
             f"{d.glyph('trash')} {d.label('Delete this inbox?')}",
             d.rule(),
             d.mono(box["address"]),
-            d.quote("The address stops working and every mail in it is dropped. This cannot be undone."),
+            d.footer("The address and every mail in it are gone for good. Points are not refunded."),
         )
     )
 
@@ -261,70 +311,100 @@ def deleted_text(address: str) -> str:
     return d.joined(
         (
             f"{d.glyph('check')} {d.label('Inbox deleted')}",
+            d.rule(),
             d.mono(address),
-            d.footer("It no longer receives mail."),
+            d.footer("Gone for good. Create another whenever you need one."),
         )
     )
 
 
-# --- inbox ---------------------------------------------------------------
-def inbox_text(box: dict[str, Any], messages: Sequence[dict[str, Any]], page: int, total: int, per_page: int) -> str:
-    head = f"{d.glyph('inbox')} {d.label('Inbox')} {d.SEP} {d.MUTED[0]}{total} message{'s' if total != 1 else ''}{d.MUTED[1]}"
+def expired_text(box: dict[str, Any] | None = None) -> str:
+    address = f"\n{d.mono(box['address'])}" if box else ""
+    return d.joined(
+        (
+            f"{d.glyph('clock')} {d.label('This inbox expired')}",
+            d.rule(),
+            f"The {economy.TTL_HOURS}-hour clock ran out, so the address is closed.{address}",
+            d.footer("Create a fresh one — it takes a point and a tap."),
+        )
+    )
+
+
+# --- mail ----------------------------------------------------------------
+def mailbox_card(box: dict[str, Any], unread: int, total: int, interval: int) -> str:
+    dot = _status_dot(unread > 0)
+    left, full = economy.left_fraction(box.get("expires_at"))
+    return d.joined(
+        (
+            f"{dot} {d.label(box['local_part'])} {d.MUTED[0]}{d.SEP} {d.esc(box['domain'])}{d.MUTED[1]}",
+            d.rule(),
+            d.mono(box["address"]),
+            d.stat_row(((unread, "unread"), (total, "total"), (economy.left_label(box.get("expires_at")), "left"))),
+            d.mono(d.meter(left, full, 12)),
+            d.footer(f"Auto-sync every {interval}s while the inbox is open."),
+        )
+    )
+
+
+def inbox_text(
+    box: dict[str, Any],
+    messages: Sequence[dict[str, Any]],
+    page: int,
+    total: int,
+    per_page: int,
+) -> str:
     if not messages:
-        return d.joined(
-            (
-                head,
-                d.rule(),
-                d.mono(box["address"]),
-                d.rule(),
-                "Nothing here yet.",
-                d.footer("Mail appears the moment a sender hits this address — you will also get an alert here."),
+        body = d.quote(
+            f"{d.label('Waiting for the first mail')}\n"
+            f"{d.MUTED[0]}Use the address above wherever you need it. New mail shows up here on its own.{d.MUTED[1]}"
+        )
+    else:
+        rows = []
+        for item in messages:
+            dot = _status_dot(not item["is_read"])
+            sender = item.get("sender_name") or item.get("sender") or "unknown"
+            clip = f" {d.glyph('attachment')}" if item.get("has_attachments") else ""
+            rows.append(
+                f"{dot} <b>{d.esc(truncate(item.get('subject') or '(no subject)', 52))}</b>{clip}\n"
+                f"   {d.MUTED[0]}{d.esc(truncate(sender, 28))} {d.SEP} {human_ago(item.get('received_at'))}{d.MUTED[1]}"
             )
-        )
-    lines: list[str] = []
-    for item in messages:
-        unread = not item["is_read"]
-        dot = d.glyph("live") if unread else d.glyph("idle")
-        sender = item["sender_name"] or item["sender"] or "unknown sender"
-        subject = item["subject"] or "(no subject)"
-        lines.append(
-            f"{dot} <b>{d.esc(truncate(subject, 52))}</b>\n"
-            f"   {d.MUTED[0]}{d.esc(truncate(sender, 28))} {d.SEP} {human_ago(item['received_at'])}"
-            f"{' ' + d.SEP + ' ' + d.glyph('attachment') if item['has_attachments'] else ''}{d.MUTED[1]}"
-        )
+        body = "\n\n".join(rows)
     pages = max(1, (total + per_page - 1) // per_page)
-    meta = d.footer(f"{box['address']} {d.SEP} page {page}/{pages}")
-    return d.joined((head, d.rule(), "\n\n".join(lines), d.rule(), meta))
+    left, full = economy.left_fraction(box.get("expires_at"))
+    return d.joined(
+        (
+            f"{d.glyph('inbox')} {d.label('Inbox')} {d.SEP} {d.clock(economy.left_label(box.get('expires_at')))}",
+            d.mono(box["address"]),
+            d.mono(d.meter(left, full, 12)),
+            d.rule(),
+            body,
+            d.rule(),
+            d.footer(f"Page {page}/{pages} {d.SEP} {total} mail {d.SEP} tap one to read it"),
+        )
+    )
 
 
 def message_text(box: dict[str, Any], detail: MessageDetail) -> str:
     summary = detail.summary
-    body = detail.text.strip()
-    if not body and detail.html:
-        from .utils import html_to_text
-
-        body = html_to_text(detail.html)
-    if not body:
-        body = "(this message has no readable text)"
-    sender_name = summary.sender_name or summary.sender or "unknown sender"
-    attachments = ""
+    sender = summary.sender_name or summary.sender or "unknown sender"
+    parts = [
+        f"{d.glyph('mail')} {d.label(truncate(summary.subject or '(no subject)', 60))}",
+        d.rule(),
+        f"{d.MUTED[0]}from{d.MUTED[1]} <b>{d.esc(sender)}</b> {d.mono(summary.sender)}",
+        f"{d.MUTED[0]}to{d.MUTED[1]} {d.mono(box['address'])}",
+        f"{d.footer(format_time(summary.received_at))}",
+        d.rule(),
+    ]
+    body = (detail.text or "").strip() or html_to_text(detail.html)
+    body = truncate(body.strip(), 2600) or "This message has no text body."
+    parts.append(d.quote(d.esc(body), expandable=True))
     if detail.attachments:
-        attachments = "\n" + "\n".join(
-            f"{d.glyph('attachment')} {d.esc(truncate(item.filename, 40))} {d.MUTED[0]}{human_size(item.size)}{d.MUTED[1]}"
+        listing = "\n".join(
+            f"{d.glyph('attachment')} {d.mono(truncate(item.filename, 40))} {d.MUTED[0]}{human_size(item.size)}{d.MUTED[1]}"
             for item in detail.attachments
         )
-    return d.joined(
-        (
-            f"{d.glyph('mail')} <b>{d.esc(sender_name)}</b>\n{d.mono(summary.sender or 'unknown')}",
-            d.rule(),
-            f"<b>{d.esc(summary.subject or '(no subject)')}</b>",
-            d.quote(d.esc(truncate(body, 3200)), expandable=True),
-            attachments.strip(),
-            d.footer(
-                f"{format_time(summary.received_at)} {d.SEP} to {box['address']}"
-            ),
-        )
-    )
+        parts += [d.rule(), d.section("Attachments"), listing]
+    return d.joined(parts)
 
 
 # --- alerts and errors ---------------------------------------------------
@@ -333,7 +413,7 @@ def new_mail_alert(box: dict[str, Any], item: MessageSummary) -> str:
     intro = truncate(item.intro, 140) if item.intro else "Open it to read the full message."
     return d.joined(
         (
-            f"{d.glyph('live')} {d.label('New mail')}",
+            f"{d.glyph('live')} {d.label('New mail')} {d.SEP} {d.clock(economy.left_label(box.get('expires_at')))}",
             d.rule(),
             f"<b>{d.esc(truncate(item.subject or '(no subject)', 70))}</b>\n{d.MUTED[0]}{d.esc(sender)}{d.MUTED[1]}",
             d.quote(d.esc(intro)),
@@ -353,13 +433,47 @@ def burst_alert(box: dict[str, Any], count: int) -> str:
     )
 
 
+def create_frames(custom: bool = False) -> list[str]:
+    """The motion beat shown while an inbox is being provisioned.
+
+    Four frames, an eight-block meter and a rotating spinner: enough to prove
+    work is happening on a slow provider, short enough not to be a wait.
+    """
+    stages = (
+        "Opening a secure line",
+        "Claiming your address",
+        f"Arming the {economy.TTL_HOURS}-hour clock",
+        "Ready",
+    )
+    frames: list[str] = []
+    width = 8
+    cost = economy.CUSTOM_COST if custom else economy.RANDOM_COST
+    for index, stage in enumerate(stages):
+        filled = round(width * (index + 1) / len(stages))
+        meter = f"{'▰' * filled}{'▱' * (width - filled)}"
+        frames.append(
+            d.joined(
+                (
+                    d.eyebrow(),
+                    d.headline("Building your inbox"),
+                    d.rule(),
+                    f"{SPIN[index % len(SPIN)]} <b>{d.esc(stage)}…</b>",
+                    d.mono(meter),
+                    d.footer(f"{cost} point{'s' if custom else ''} reserved while this runs."),
+                )
+            )
+        )
+    return frames
+
+
 ERROR_COPY = {
     "unavailable": ("Mail is offline", "The mail service did not answer. Try again in a few seconds."),
     "rate_limit": ("Too many requests", "Mail is coming in too fast right now. Give it a moment, then retry."),
-    "limit": (
-        "Inbox limit reached",
-        "Delete an inbox you no longer need, invite a friend for +1 slot, or ask the admin for premium.",
+    "points": (
+        "Not enough points",
+        "A random inbox costs 1 point, your own name costs 5. Invite a friend for +1, or earn more from the wallet.",
     ),
+    "expired": ("Inbox expired", "The four-hour clock ran out. Create a fresh address to keep receiving."),
     "address": ("That name is not valid", "Use 3-30 lowercase letters, digits, dots or hyphens."),
     "conflict": ("Name already taken", "Somebody grabbed that address. Try another one."),
     "domain": ("Domain not available", "Pick one from the list the bot showed you."),
@@ -378,7 +492,11 @@ def error_text(code: str, detail: str | None = None) -> str:
 
 
 def banned_text(reason: str | None) -> str:
-    parts = [f"{d.glyph('shield')} {d.label('Access paused')}", d.rule(), "Your access to GRAVIX Mail was stopped by the admin."]
+    parts = [
+        f"{d.glyph('shield')} {d.label('Access paused')}",
+        d.rule(),
+        "Your access to GRAVIX Mail was stopped by the admin.",
+    ]
     if reason:
         parts.append(d.quote(d.esc(reason)))
     return d.joined(parts)
@@ -403,6 +521,7 @@ def toast(code: str) -> str:
 def admin_home(stats: dict[str, int], maintenance: bool, admin_username: str = "") -> str:
     mode = "maintenance" if maintenance else "live"
     owner = f"owner @{admin_username}" if admin_username else "admins stay online"
+    points_out = stats.get("points_out", 0)
     return d.joined(
         (
             f"{d.glyph('admin')} {d.label('Admin console')} {d.SEP} {d.MUTED[0]}{mode}{d.MUTED[1]}",
@@ -418,20 +537,20 @@ def admin_home(stats: dict[str, int], maintenance: bool, admin_username: str = "
                 (
                     (f"+{stats['today_users']}", "users today"),
                     (f"+{stats['today_messages']}", "mails today"),
-                    (d.glyph("premium") + f" {stats['premium']}", "premium"),
+                    (f"{d.glyph('points')} {points_out}", "points held"),
                 )
             ),
             d.footer(
-                f"{stats['banned']} banned {d.SEP} {owner} {d.SEP} maintenance pauses users"
+                f"{stats['banned']} banned {d.SEP} {stats['premium']} premium {d.SEP} {owner}"
             ),
         )
     )
 
 
-def admin_user(user: dict[str, Any], boxes: int, limit: int) -> str:
+def admin_user(user: dict[str, Any], boxes: int, points: int) -> str:
     handle = f"@{user['username']}" if user.get("username") else "no username"
     flags = []
-    flags.append("premium" if user["is_premium"] else "free")
+    flags.append("premium" if user["is_premium"] else "standard")
     if user["is_banned"]:
         flags.append("banned")
     if not user["notify"]:
@@ -444,7 +563,8 @@ def admin_user(user: dict[str, Any], boxes: int, limit: int) -> str:
             f"{d.mono(str(user['tg_id']))} {d.SEP} {' '.join(flags)}",
             d.stat_row(
                 (
-                    (f"{boxes}/{limit}", "inboxes"),
+                    (f"{d.glyph('inbox')} {boxes}", "live"),
+                    (f"{d.glyph('points')} {points}", "wallet"),
                     (user["inboxes_created"], "created"),
                     (format_time(user["created_at"]), "joined"),
                 )
@@ -514,7 +634,7 @@ def no_mailboxes() -> str:
         (
             f"{d.glyph('inbox')} {d.label('No inboxes yet')}",
             d.rule(),
-            "Create your first one — it takes a single tap and lives until you delete it.",
+            f"Create your first one — {economy.RANDOM_COST} point, and the clock starts at once.",
         )
     )
 
@@ -526,7 +646,7 @@ def box_list(boxes: Sequence[dict[str, Any]], unread_map: dict[int, int]) -> str
         dot = d.glyph("live") if unread else d.glyph("idle")
         lines.append(
             f"{dot} {d.mono(box['address'])}\n"
-            f"   {d.MUTED[0]}{unread} unread {d.SEP} {human_ago(box['created_at'])}{d.MUTED[1]}"
+            f"   {d.MUTED[0]}{unread} unread {d.SEP} {d.clock(economy.left_label(box.get('expires_at')))}{d.MUTED[1]}"
         )
     return d.joined(
         (
@@ -542,10 +662,14 @@ def box_list(boxes: Sequence[dict[str, Any]], unread_map: dict[int, int]) -> str
 # --- design gallery ------------------------------------------------------
 def design_gallery() -> list[tuple[str, str]]:
     """Every screen state, for the admin ``/design`` review route."""
+    now = dt.datetime.now(dt.UTC)
     sample_box = {
         "address": "quiet.harbor472@euploading.com",
-        "provider": "gravix",
+        "local_part": "quiet.harbor472",
+        "domain": "euploading.com",
+        "provider": "live",
         "created_at": "2026-11-29T10:12:00+00:00",
+        "expires_at": (now + dt.timedelta(hours=3, minutes=18)).isoformat(timespec="seconds"),
         "last_checked": "2026-11-29T10:14:00+00:00",
     }
     sample_summary = MessageSummary(
@@ -587,30 +711,41 @@ def design_gallery() -> list[tuple[str, str]]:
         "inboxes_created": 4,
         "created_at": "2026-11-20T09:00:00+00:00",
         "last_seen": "2026-11-29T10:14:00+00:00",
-        "_limit": 2,
-        "referral_bonus": 1,
+        "points": 3,
+        "points_earned": 6,
+        "points_spent": 3,
     }
-    stats = {"users": 128, "mailboxes": 73, "messages": 1640, "today_users": 6, "today_messages": 91, "premium": 12, "banned": 1}
+    stats = {
+        "users": 128,
+        "mailboxes": 73,
+        "messages": 1640,
+        "today_users": 6,
+        "today_messages": 91,
+        "premium": 12,
+        "banned": 1,
+        "points_out": 244,
+    }
+    history = [
+        {"detail": "1 - inbox", "created_at": "2026-11-29T10:12:00+00:00"},
+        {"detail": "1 - referral", "created_at": "2026-11-28T09:00:00+00:00"},
+    ]
     return [
-        ("01 · Welcome", welcome("Ankit", 1, 45)),
+        ("01 · Welcome", welcome("Ankit", 3, 45)),
         ("02 · Dashboard", home(user, [sample_box], 1)),
-        ("03 · Inbox ready", created_text(sample_box)),
-        ("04 · Inbox card", mailbox_card(sample_box, 1, 2, 45)),
-        ("05 · Inbox list", inbox_text(sample_box, sample_messages, 1, 2, 8)),
-        ("06 · Empty inbox", inbox_text(sample_box, [], 1, 0, 8)),
-        ("07 · Message", message_text(sample_box, detail)),
-        ("08 · New mail alert", new_mail_alert(sample_box, sample_summary)),
-        ("09 · Error", error_text("limit")),
-        ("10 · Banned", banned_text("Spam reports")),
-        ("11 · Maintenance", maintenance_text()),
-        ("12 · Admin console", admin_home(stats, False)),
-        ("13 · Admin user", admin_user(user, 2, 3)),
+        ("03 · Create inbox", new_inbox_prompt()),
+        ("04 · Creating", create_frames()[1]),
+        ("05 · Inbox ready", created_text(sample_box)),
+        ("06 · Inbox card", mailbox_card(sample_box, 1, 2, 45)),
+        ("07 · Inbox list", inbox_text(sample_box, sample_messages, 1, 2, 8)),
+        ("08 · Empty inbox", inbox_text(sample_box, [], 1, 0, 8)),
+        ("09 · Message", message_text(sample_box, detail)),
+        ("10 · New mail alert", new_mail_alert(sample_box, sample_summary)),
+        ("11 · No points", error_text("points")),
+        ("12 · Expired", expired_text(sample_box)),
+        ("13 · Wallet", wallet_text(user, history)),
         ("14 · Settings", settings_text(user)),
-        (
-            "15 · Refer & earn",
-            refer_text(
-                "https://t.me/gravix_bot?start=ref_5610858626", 3, 3, 1, 1
-            ),
-        ),
+        ("15 · Refer & earn", refer_text("https://t.me/gravix_bot?start=ref_5610858626", 3, 3, 1)),
         ("16 · New referral", referral_credit("Riya", 1)),
+        ("17 · Admin console", admin_home(stats, False)),
+        ("18 · Admin user", admin_user(user, 2, 3)),
     ]

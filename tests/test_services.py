@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import replace
 
 import pytest
@@ -9,7 +10,6 @@ from gravix.providers import ProviderPool
 from gravix.services import (
     MailboxError,
     MailboxService,
-    mailbox_limit,
     normalise_local,
     random_local_part,
     validate_local,
@@ -53,24 +53,94 @@ async def test_create_random_inbox(service, user, mail_api):
 
 
 @pytest.mark.asyncio
-async def test_create_custom_name(service, user):
+async def test_create_custom_name(service, user, db):
+    await db.grant_points(user["tg_id"], 2, reason="test top-up")
     box = await service.create(user=user, local="ankit.mail")
     # The provider is dot-insensitive, so dots are dropped or the inbox cannot be opened.
     assert box["local_part"] == "ankitmail"
     assert box["address"] == "ankitmail@gravix.test"
+    refreshed = await db.get_user(user["tg_id"])
+    assert refreshed["points"] == 0
+    assert refreshed["points_spent"] == 5
 
 
 @pytest.mark.asyncio
-async def test_free_limit_then_premium(service, user, db):
+async def test_new_user_starts_with_three_points(db):
+    fresh = await db.touch_user(777, "fresh", "Fresh")
+    assert fresh["points"] == 3
+    assert fresh["points_earned"] == 3
+    assert fresh["points_spent"] == 0
+
+
+@pytest.mark.asyncio
+async def test_random_inbox_costs_one_point(service, user, db):
+    box = await service.create(user=user)
+    assert box["expires_at"]
+    refreshed = await db.get_user(user["tg_id"])
+    assert refreshed["points"] == 2
+    assert refreshed["points_spent"] == 1
+    history = await db.points_history(user["tg_id"])
+    assert history[0]["kind"] == "points.spend"
+
+
+@pytest.mark.asyncio
+async def test_inbox_lives_exactly_four_hours(service, user):
+    box = await service.create(user=user)
+    created = dt.datetime.fromisoformat(box["created_at"])
+    expires = dt.datetime.fromisoformat(box["expires_at"])
+    assert expires - created == dt.timedelta(hours=4)
+
+
+@pytest.mark.asyncio
+async def test_expired_inbox_closes_and_leaves_the_wallet_alone(service, user, db):
+    box = await service.create(user=user)
+    before = await db.get_user(user["tg_id"])
+    await db.conn.execute(
+        "UPDATE mailboxes SET expires_at = ? WHERE id = ?",
+        ("2000-01-01T00:00:00+00:00", box["id"]),
+    )
+    await db.conn.commit()
+    assert await db.mailbox_count(user["tg_id"]) == 0
+    assert await db.expire_mailboxes() == 1
+    reloaded = await db.get_mailbox(box["id"])
+    assert reloaded is not None and reloaded["active"] == 0
+    after = await db.get_user(user["tg_id"])
+    assert after["points"] == before["points"]
+
+
+@pytest.mark.asyncio
+async def test_three_points_buy_three_inboxes_then_stop(service, user, db):
     for _ in range(3):
         await service.create(user=user)
     with pytest.raises(MailboxError) as caught:
         await service.create(user=user)
-    assert caught.value.code == "limit"
-    await db.set_premium(user["tg_id"], True)
-    premium_user = await db.get_user(user["tg_id"])
-    box = await service.create(user=premium_user)
-    assert box["id"]
+    assert caught.value.code == "points"
+    assert await db.mailbox_count(user["tg_id"]) == 3
+    assert (await db.get_user(user["tg_id"]))["points"] == 0
+
+
+@pytest.mark.asyncio
+async def test_custom_name_needs_five_points_and_creates_nothing(service, user, mail_api, db):
+    with pytest.raises(MailboxError) as caught:
+        await service.create(user=user, local="ankit.mail")
+    assert caught.value.code == "points"
+    assert mail_api.accounts == {}
+    assert (await db.get_user(user["tg_id"]))["points"] == 3
+
+
+@pytest.mark.asyncio
+async def test_referral_awards_one_point_and_lands_in_the_ledger(db):
+    await db.touch_user(1, "referrer", "One")
+    await db.touch_user(2, "invitee", "Two")
+    assert await db.attach_referrer(2, 1)
+    await db.grant_referral_bonus(1, 1)
+    referrer = await db.get_user(1)
+    assert referrer["points"] == 4
+    invited, bonus = await db.referral_stats(1)
+    assert invited == 1
+    assert bonus == 1
+    kinds = [row["kind"] for row in await db.points_history(1)]
+    assert "points.earn" in kinds
 
 
 @pytest.mark.asyncio
@@ -213,16 +283,10 @@ async def test_create_rolls_over_to_maildrop_when_mailtm_is_down(db, settings, m
 
 
 @pytest.mark.asyncio
-async def test_free_plan_allows_one_inbox_and_a_referral_adds_the_next(db, pool, settings):
-    service = MailboxService(db, pool, replace(settings, free_limit=1))
-    created = await db.touch_user(502, "one", "One")
-    assert mailbox_limit(created, service.settings) == 1
-    await service.create(user=created)
-    with pytest.raises(MailboxError) as caught:
-        await service.create(user=created)
-    assert caught.value.code == "limit"
-    await db.grant_referral_bonus(502, 1)
-    refreshed = await db.get_user(502)
-    assert mailbox_limit(refreshed, service.settings) == 2
-    box = await service.create(user=refreshed)
-    assert box["provider"] == "mail.tm"
+async def test_wallet_cannot_go_negative(db):
+    await db.touch_user(502, "one", "One")
+    assert await db.spend_points(502, 1) is True
+    assert await db.spend_points(502, 1) is True
+    assert await db.spend_points(502, 1) is True
+    assert await db.spend_points(502, 1) is False
+    assert (await db.get_user(502))["points"] == 0

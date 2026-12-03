@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 from contextlib import suppress
 
@@ -7,8 +8,8 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 
+from .. import economy, texts
 from .. import keyboards as kbd
-from .. import texts
 from ..config import Settings
 from ..db import Database
 from ..keyboards import BoxCB, MenuCB
@@ -22,7 +23,31 @@ PER_PAGE = 6
 
 
 def _error_kb(code: str) -> InlineKeyboardMarkup:
-    return kbd.limit_kb() if code == "limit" else kbd.retry_create()
+    return kbd.points_kb() if code in ("points", "expired") else kbd.retry_create()
+
+
+def _gone_alert() -> str:
+    return "This inbox expired or was removed"
+
+
+async def _animate(call: CallbackQuery, settings: Settings, custom: bool = False) -> None:
+    frames = texts.create_frames(custom)
+    await common.play_progress(call, frames[:-1], settings.motion_delay)
+
+
+async def _animate_message(
+    message: Message, settings: Settings, custom: bool = False
+) -> Message | None:
+    """The /new path has no card to edit, so it grows its own placeholder."""
+    frames = texts.create_frames(custom)
+    if settings.motion_delay <= 0:
+        return None
+    note = await message.answer(frames[0])
+    for frame in frames[1:-1]:
+        with suppress(Exception):
+            await note.edit_text(frame)
+        await asyncio.sleep(settings.motion_delay)
+    return note
 
 
 async def list_card(db: Database, tg_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -59,8 +84,11 @@ async def _render_card(call: CallbackQuery, db: Database, box: dict, settings: S
 
 # --- creating ------------------------------------------------------------
 @router.callback_query(MenuCB.filter(F.view == "create"))
-async def create_random(call: CallbackQuery, service: MailboxService, db_user: dict) -> None:
+async def create_random(
+    call: CallbackQuery, service: MailboxService, settings: Settings, db_user: dict
+) -> None:
     await call.answer("Creating your inbox")
+    await _animate(call, settings)
     try:
         box = await service.create(user=db_user)
     except MailboxError as exc:
@@ -70,24 +98,35 @@ async def create_random(call: CallbackQuery, service: MailboxService, db_user: d
 
 
 @router.message(Command("new"))
-async def new_command(message: Message, service: MailboxService, db_user: dict) -> None:
+async def new_command(
+    message: Message, service: MailboxService, settings: Settings, db_user: dict
+) -> None:
+    note = await _animate_message(message, settings)
     try:
         box = await service.create(user=db_user)
     except MailboxError as exc:
-        await message.answer(texts.error_text(exc.code), reply_markup=_error_kb(exc.code))
+        target = note or message
+        await target.answer(texts.error_text(exc.code), reply_markup=_error_kb(exc.code))
         return
-    await message.answer(texts.created_text(box), reply_markup=kbd.created_actions(box))
+    if note is not None:
+        await note.edit_text(texts.created_text(box), reply_markup=kbd.created_actions(box))
+    else:
+        await message.answer(texts.created_text(box), reply_markup=kbd.created_actions(box))
 
 
 @router.callback_query(MenuCB.filter(F.view == "custom"))
-async def ask_custom(call: CallbackQuery, state) -> None:
+async def ask_custom(call: CallbackQuery, state, db_user: dict) -> None:
     await call.answer()
     await state.set_state(InboxFlow.waiting_local)
-    await common.edit(call, texts.custom_prompt())
+    await common.edit(call, texts.custom_prompt(economy.wallet(db_user)))
 
 
 @router.message(InboxFlow.waiting_local, F.text)
-async def take_custom_name(message: Message, state, service: MailboxService) -> None:
+async def take_custom_name(message: Message, state, service: MailboxService, db_user: dict) -> None:
+    if economy.wallet(db_user) < economy.CUSTOM_COST:
+        await state.clear()
+        await message.answer(texts.error_text("points"), reply_markup=kbd.points_kb())
+        return
     local = normalise_local(message.text or "")
     if not validate_local(local):
         await message.answer(texts.error_text("address"))
@@ -104,7 +143,14 @@ async def take_custom_name(message: Message, state, service: MailboxService) -> 
 
 
 @router.callback_query(InboxFlow.choosing_domain, BoxCB.filter(F.action == "pick_domain"))
-async def pick_domain(call: CallbackQuery, callback_data: BoxCB, state, service: MailboxService, db_user: dict) -> None:
+async def pick_domain(
+    call: CallbackQuery,
+    callback_data: BoxCB,
+    state,
+    service: MailboxService,
+    settings: Settings,
+    db_user: dict,
+) -> None:
     data = await state.get_data()
     await state.clear()
     local = data.get("local")
@@ -113,6 +159,7 @@ async def pick_domain(call: CallbackQuery, callback_data: BoxCB, state, service:
         await common.edit(call, texts.no_mailboxes())
         return
     await call.answer("Creating your inbox")
+    await _animate(call, settings, custom=True)
     try:
         box = await service.create(user=db_user, local=local, domain=callback_data.arg)
     except MailboxError as exc:
@@ -133,7 +180,7 @@ async def list_boxes(call: CallbackQuery, db: Database, db_user: dict) -> None:
 async def open_box(call: CallbackQuery, callback_data: BoxCB, db: Database, settings: Settings) -> None:
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     await call.answer()
     await _render_card(call, db, box, settings)
@@ -143,7 +190,7 @@ async def open_box(call: CallbackQuery, callback_data: BoxCB, db: Database, sett
 async def open_inbox(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     await call.answer()
     with suppress(MailboxError):
@@ -156,7 +203,7 @@ async def open_inbox(call: CallbackQuery, callback_data: BoxCB, db: Database, se
 async def refresh_inbox(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     fresh = 0
     try:
@@ -172,7 +219,7 @@ async def refresh_inbox(call: CallbackQuery, callback_data: BoxCB, db: Database,
 async def sync_box(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService, settings: Settings) -> None:
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     try:
         fresh = len(await service.sync(box))
@@ -188,7 +235,7 @@ async def open_message(call: CallbackQuery, callback_data: BoxCB, db: Database, 
     await call.answer()
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     try:
         detail = await service.detail(box, callback_data.arg)
@@ -207,7 +254,7 @@ async def open_message(call: CallbackQuery, callback_data: BoxCB, db: Database, 
 async def send_attachment(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     message_id, _, index_raw = callback_data.arg.partition(":")
     await call.answer("Fetching the file")
@@ -230,7 +277,7 @@ async def send_attachment(call: CallbackQuery, callback_data: BoxCB, db: Databas
 async def delete_message(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     with suppress(MailboxError):
         await service.delete_message(box, callback_data.arg)
@@ -242,7 +289,7 @@ async def delete_message(call: CallbackQuery, callback_data: BoxCB, db: Database
 async def toggle_box_notify(call: CallbackQuery, callback_data: BoxCB, db: Database, settings: Settings) -> None:
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     await db.set_mailbox_notify(box["id"], not bool(box["notify"]))
     fresh = await db.get_mailbox(box["id"]) or box
@@ -255,7 +302,7 @@ async def ask_delete_box(call: CallbackQuery, callback_data: BoxCB, db: Database
     await call.answer()
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     await common.edit(
         call,
@@ -271,7 +318,7 @@ async def ask_delete_box(call: CallbackQuery, callback_data: BoxCB, db: Database
 async def delete_box(call: CallbackQuery, callback_data: BoxCB, db: Database, service: MailboxService) -> None:
     box = await common.owned_box(db, callback_data.box_id, call.from_user.id)
     if box is None:
-        await call.answer("This inbox is gone", show_alert=True)
+        await call.answer(_gone_alert(), show_alert=True)
         return
     await call.answer("Deleting")
     await service.delete(box)

@@ -6,6 +6,7 @@ import re
 import secrets
 from typing import Any
 
+from . import economy
 from .config import Settings
 from .db import Database
 from .providers import MessageDetail, MessageSummary, ProviderError, ProviderPool
@@ -53,10 +54,9 @@ def validate_local(value: str) -> bool:
     return not any(token in value for token in ("..", "--", "._", "_.", "-.", ".-"))
 
 
-def mailbox_limit(user: dict[str, Any], settings: Settings) -> int:
-    """Plan size plus the slots earned from referrals."""
-    base = settings.premium_limit if user["is_premium"] else settings.free_limit
-    return base + int(user.get("referral_bonus") or 0)
+def cost_for(custom: bool) -> int:
+    """One point for a random address, five for a name you choose."""
+    return economy.cost_for(custom)
 
 
 def _from_provider(exc: ProviderError) -> MailboxError:
@@ -82,7 +82,7 @@ class MailboxService:
             raise _from_provider(exc) from exc
 
     def limit_for(self, user: dict[str, Any]) -> int:
-        return mailbox_limit(user, self.settings)
+        return int(user.get("points") or 0)
 
     async def create(
         self,
@@ -91,11 +91,6 @@ class MailboxService:
         local: str | None = None,
         domain: str | None = None,
     ) -> dict[str, Any]:
-        active = await self.db.mailbox_count(user["tg_id"])
-        limit = self.limit_for(user)
-        if active >= limit:
-            raise MailboxError("limit", f"{active}/{limit}")
-
         client, names = await self._pick()
         if domain is not None and domain not in names:
             raise MailboxError("domain")
@@ -104,6 +99,12 @@ class MailboxService:
         candidate = normalise_local(local or "") if custom else random_local_part()
         if custom and not validate_local(candidate):
             raise MailboxError("address")
+
+        cost = cost_for(custom)
+        fresh = await self.db.get_user(user["tg_id"])
+        balance = int((fresh or user).get("points") or 0)
+        if balance < cost:
+            raise MailboxError("points", f"{balance}/{cost}")
 
         password = secrets.token_urlsafe(12)
         client, address, candidate, chosen_domain, account = await self._provision(
@@ -130,6 +131,10 @@ class MailboxService:
             provider_id=account_id,
             notify=bool(user.get("notify", 1)),
         )
+        paid = await self.db.spend_points(user["tg_id"], cost, reason="custom inbox" if custom else "inbox")
+        if not paid:
+            await self.db.deactivate_mailbox(box["id"])
+            raise MailboxError("points", f"{balance}/{cost}")
         await self.db.bump_inbox_counter(user["tg_id"])
         await self.db.log_event("mailbox.create", address, user["tg_id"])
         return box

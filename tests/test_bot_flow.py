@@ -160,6 +160,71 @@ async def test_create_inbox_from_a_button(harness, mail_api):
 
 
 @pytest.mark.asyncio
+async def test_create_inbox_debits_one_point(harness, db):
+    await feed(harness, make_message(GUEST_ID, "/start"), update_id=1)
+    sent = harness.rec.last("SendMessage")
+    menu_message = Message(
+        message_id=2,
+        date=dt.datetime.now(dt.UTC),
+        chat=Chat(id=GUEST_ID, type="private"),
+        text=sent.text,
+    )
+    await feed(
+        harness,
+        make_callback(GUEST_ID, MenuCB(view="create").pack(), menu_message),
+        update_id=2,
+    )
+    user = await db.get_user(GUEST_ID)
+    assert user["points"] == 2
+    assert user["points_spent"] == 1
+
+
+@pytest.mark.asyncio
+async def test_empty_wallet_gets_the_points_card(harness, db):
+    await feed(harness, make_message(GUEST_ID, "/start"), update_id=1)
+    await db.spend_points(GUEST_ID, 3, reason="test drain")
+    sent = harness.rec.last("SendMessage")
+    menu_message = Message(
+        message_id=2,
+        date=dt.datetime.now(dt.UTC),
+        chat=Chat(id=GUEST_ID, type="private"),
+        text=sent.text,
+    )
+    await feed(
+        harness,
+        make_callback(GUEST_ID, MenuCB(view="create").pack(), menu_message),
+        update_id=2,
+    )
+    edited = harness.rec.last("EditMessageText")
+    assert "Not enough points" in edited.text
+    labels = [button.text for row in edited.reply_markup.inline_keyboard for button in row]
+    assert any("Refer" in label for label in labels)
+
+
+@pytest.mark.asyncio
+async def test_play_progress_edits_through_the_frames():
+    from gravix import texts
+    from gravix.handlers import common
+
+    class StubMessage:
+        def __init__(self) -> None:
+            self.edits: list[str] = []
+
+        async def edit_text(self, text: str, **kwargs) -> None:
+            self.edits.append(text)
+
+    frames = texts.create_frames()
+    shown = StubMessage()
+    await common.play_progress(SimpleNamespace(message=shown), frames[:-1], 0.001)
+    assert shown.edits == frames[:-1]
+    assert any("Building your inbox" in text for text in shown.edits)
+
+    skipped = StubMessage()
+    await common.play_progress(SimpleNamespace(message=skipped), frames, 0)
+    assert skipped.edits == []
+
+
+@pytest.mark.asyncio
 async def test_admin_console_is_admin_only(harness):
     message = make_message(GUEST_ID, "/start")
     await feed(harness, make_callback(GUEST_ID, AdminCB(action="home").pack(), message))

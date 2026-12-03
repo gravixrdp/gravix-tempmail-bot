@@ -9,12 +9,11 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from .. import design as d
+from .. import economy, texts
 from .. import keyboards as kbd
-from .. import texts
 from ..config import Settings
 from ..db import Database
 from ..keyboards import AdminCB
-from ..services import mailbox_limit
 from ..states import AdminFlow
 from . import common
 
@@ -33,13 +32,12 @@ async def console(db: Database, admin_username: str = "") -> tuple[str, InlineKe
     ), kbd.admin_menu(maintenance)
 
 
-async def _user_card(db: Database, settings: Settings, tg_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
+async def _user_card(db: Database, tg_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
     user = await db.get_user(tg_id)
     if user is None:
         return None
     boxes = await db.mailbox_count(tg_id)
-    limit = mailbox_limit(user, settings)
-    return texts.admin_user(user, boxes, limit), kbd.admin_user_kb(user)
+    return texts.admin_user(user, boxes, economy.wallet(user)), kbd.admin_user_kb(user)
 
 
 def _allowed(settings: Settings, tg_id: int) -> bool:
@@ -84,7 +82,7 @@ async def lookup_user(message: Message, state: FSMContext, db: Database, setting
     if not raw.isdigit():
         await message.answer("Send a numeric Telegram id.", reply_markup=kbd.cancel_kb())
         return
-    card = await _user_card(db, settings, int(raw))
+    card = await _user_card(db, int(raw))
     if card is None:
         await message.answer(f"No user with id {raw}.", reply_markup=kbd.cancel_kb())
         return
@@ -102,7 +100,7 @@ async def show_user(call: CallbackQuery, callback_data: AdminCB, db: Database, s
     except ValueError:
         await call.answer("Bad id", show_alert=True)
         return
-    card = await _user_card(db, settings, tg_id)
+    card = await _user_card(db, tg_id)
     if card is None:
         await call.answer("No such user", show_alert=True)
         return
@@ -137,7 +135,7 @@ async def change_user(call: CallbackQuery, callback_data: AdminCB, db: Database,
         await db.set_premium(tg_id, False)
         await db.log_event("user.premium_off", str(tg_id), call.from_user.id)
         toast = "Premium removed"
-    card = await _user_card(db, settings, tg_id)
+    card = await _user_card(db, tg_id)
     await call.answer(toast)
     if card is not None:
         await common.edit(call, card[0], card[1])

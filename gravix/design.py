@@ -1,10 +1,16 @@
-"""GRAVIX design tokens.
+"""GRAVIX Mail — Obsidian Vault design tokens.
 
-Every bot surface renders through these primitives, so weight, spacing and
-iconography stay identical across screens. Telegram has no CSS: the "tokens"
-here are the glyph set, the weight map (bold/italic/mono), the rule widths and
-the spacing macros. Custom premium emoji, when configured, override a glyph
-without touching any screen code.
+Who: privacy-minded people who spin up a throwaway inbox from their phone.
+Job: one obvious action per screen — start the clock, read the mail, spend a point.
+Mood: obsidian, quiet, exact.
+Direction: a dark command surface with one gold accent, geometric glyphs and a
+mono eyebrow; hierarchy comes from weight and spacing, never from decoration.
+Memorable: every inbox carries a live four-hour clock you can watch drain.
+
+Telegram gives us no CSS, so the tokens below are the whole system: semantic
+colour names (the reference palette for the design route), the weight map,
+the glyph set, rule widths and spacing macros. Custom premium emoji override a
+glyph without touching any screen code.
 """
 
 from __future__ import annotations
@@ -12,12 +18,30 @@ from __future__ import annotations
 import html
 from collections.abc import Iterable, Mapping
 
+# --- colour tokens --------------------------------------------------------
+# Telegram renders its own theme, so these are the reference values the copy
+# is composed against: dark surface, near-white text, one warm accent.
+COLORS: dict[str, str] = {
+    "bg": "#0B0B0F",
+    "surface": "#14131A",
+    "border": "#26232E",
+    "text": "#F5F3FF",
+    "heading": "#FFFFFF",
+    "muted": "#9A94A6",
+    "accent": "#C6A15B",
+    "danger": "#E5484D",
+    "success": "#4CC38A",
+}
+
+EYEBROW = "GRAVIX MAIL · PREMIUM"
+
 # --- glyph tokens ---------------------------------------------------------
 GLYPHS: dict[str, str] = {
     "brand": "✦",
     "mail": "✉",
     "inbox": "▤",
-    "premium": "◈",
+    "points": "◈",
+    "premium": "✧",
     "live": "●",
     "idle": "○",
     "bolt": "⌁",
@@ -39,6 +63,8 @@ GLYPHS: dict[str, str] = {
     "bullet": "▸",
     "pen": "✎",
     "gift": "❖",
+    "spend": "⊖",
+    "earn": "⊕",
 }
 
 # --- weight / spacing tokens ---------------------------------------------
@@ -83,6 +109,11 @@ def spaced(text: str, gap: str = " ") -> str:
     return gap.join(text.upper())
 
 
+def eyebrow(text: str = EYEBROW) -> str:
+    """The small mono line every screen opens with."""
+    return f"<code>{esc(text.upper())}</code>"
+
+
 def wordmark(text: str) -> str:
     return f"{glyph('brand')} <b>{spaced(text)}</b>"
 
@@ -94,8 +125,16 @@ def title(text: str, sub: str | None = None) -> str:
     return head
 
 
+def headline(text: str) -> str:
+    return f"<b>{esc(text)}</b>"
+
+
 def label(text: str) -> str:
     return f"<b>{esc(text)}</b>"
+
+
+def section(text: str) -> str:
+    return f"<b>{esc(text.upper())}</b>"
 
 
 def mono(value: object) -> str:
@@ -119,11 +158,23 @@ def badge(text: str) -> str:
     return f"<code>{esc(text.upper())}</code>"
 
 
+def points(value: object) -> str:
+    return f"{glyph('points')} <b>{esc(value)}</b> {MUTED[0]}pts{MUTED[1]}"
+
+
+def clock(value: object) -> str:
+    return f"{glyph('clock')} <b>{esc(value)}</b>"
+
+
 def bar(value: int, total: int, width: int = 8) -> str:
     if total <= 0:
         return "▱" * width
     filled = max(0, min(width, round(width * value / total)))
     return f"{'▰' * filled}{'▱' * (width - filled)}"
+
+
+def meter(value: int, total: int, width: int = 10) -> str:
+    return bar(value, total, width)
 
 
 def kv(key: str, value: str, *, mono_value: bool = False) -> str:
@@ -144,6 +195,11 @@ def card(head: str, body: str, meta: str | None = None) -> str:
     if meta:
         parts.append(quote(meta))
     return "\n".join(parts)
+
+
+def panel(body: str) -> str:
+    """A quiet inset block: the wallet, the clock, a single promise."""
+    return quote(body)
 
 
 def joined(blocks: Iterable[str], gap: str = GAP_L) -> str:

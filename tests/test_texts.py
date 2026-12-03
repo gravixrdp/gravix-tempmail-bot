@@ -13,27 +13,49 @@ def test_welcome_escapes_user_input():
 
 def test_gallery_covers_every_state():
     gallery = texts.design_gallery()
-    assert len(gallery) == 16
+    assert len(gallery) == 18
     assert all(body.strip() for _, body in gallery)
     assert gallery[0][0].startswith("01")
+    titles = [title for title, _ in gallery]
+    assert any("No points" in title for title in titles)
+    assert any("Creating" in title for title in titles)
+    assert any("Expired" in title for title in titles)
 
 
-def test_refer_screen_carries_the_link_and_the_earned_slots():
-    text = texts.refer_text("https://t.me/gravix_bot?start=ref_42", 3, 3, 1, 1)
+def test_refer_screen_carries_the_link_and_the_earned_points():
+    text = texts.refer_text("https://t.me/gravix_bot?start=ref_42", 3, 3, 1)
     assert "https://t.me/gravix_bot?start=ref_42" in text
+    assert "+3" in text
+    assert "1 point" in text
+
+
+def test_welcome_sells_the_wallet_not_a_slot_plan():
+    text = texts.welcome("Ankit", 3, 45)
     assert "3" in text
-    assert "1 inbox" in text
+    assert "1 point" in text
+    assert "5 points" in text
+    assert "4 hours" in text
 
 
-def test_free_plan_copy_says_one_inbox():
-    assert "1 inbox free" in texts.welcome("Ankit", 1, 45)
-    assert "3 inboxes free" in texts.welcome("Ankit", 3, 45)
+def test_creating_frames_are_distinct_and_show_progress():
+    frames = texts.create_frames()
+    assert len(frames) == 4
+    assert len(set(frames)) == len(frames)
+    assert "Building your inbox" in frames[0]
+    assert "▰" in frames[-1]
+    assert "▱" in frames[0]
 
 
 def test_empty_inbox_state_is_a_real_empty_state():
-    box = {"address": "a@gravix.test", "provider": "mail.tm", "created_at": "2026-11-29T10:00:00+00:00", "last_checked": None}
+    box = {
+        "address": "a@gravix.test",
+        "provider": "mail.tm",
+        "created_at": "2026-11-29T10:00:00+00:00",
+        "expires_at": "2099-11-29T14:00:00+00:00",
+        "last_checked": None,
+    }
     text = texts.inbox_text(box, [], 1, 0, 6)
-    assert "Nothing here yet" in text
+    assert "Waiting for the first mail" in text
     assert "a@gravix.test" in text
 
 
@@ -43,7 +65,7 @@ def test_error_copy_falls_back_for_unknown_codes():
 
 
 def test_new_mail_alert_is_escaped():
-    box = {"address": "a@gravix.test", "provider": "mail.tm"}
+    box = {"address": "a@gravix.test", "provider": "mail.tm", "expires_at": "2099-11-29T14:00:00+00:00"}
     summary = MessageSummary(
         id="m1",
         sender="x@y.z",

@@ -16,8 +16,6 @@ def settings(tmp_path) -> Settings:
         admin_ids=frozenset({ADMIN_ID}),
         db_path=tmp_path / "gravix.sqlite3",
         providers=(ProviderSpec("mail.tm", "https://api.mail.tm", "Mail.TM"),),
-        free_limit=3,
-        premium_limit=25,
         notify_interval=45,
         throttle_seconds=0.0,
         custom_emoji={},

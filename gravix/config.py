@@ -36,13 +36,12 @@ class Settings:
     admin_ids: frozenset[int]
     db_path: Path
     providers: tuple[ProviderSpec, ...]
-    free_limit: int
-    premium_limit: int
     notify_interval: int
     throttle_seconds: float
     custom_emoji: dict[str, int]
     referral_bonus: int = 1
     admin_username: str = ADMIN_USERNAME
+    motion_delay: float = 0.0
 
     def is_admin(self, tg_id: int | None) -> bool:
         return tg_id is not None and tg_id in self.admin_ids
@@ -122,26 +121,24 @@ def _custom_emoji(env: Mapping[str, str]) -> dict[str, int]:
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     source: Mapping[str, str] = os.environ if env is None else env
     token = (source.get("BOT_TOKEN") or "").strip()
-    free = _int(source, "FREE_MAILBOX_LIMIT", 1)
-    premium = _int(source, "PREMIUM_MAILBOX_LIMIT", 25)
-    if free < 1 or premium < free:
-        raise ConfigError("Limits must be positive and PREMIUM_MAILBOX_LIMIT >= FREE_MAILBOX_LIMIT")
     interval = _int(source, "NOTIFY_INTERVAL", 45)
     if interval < 15:
         raise ConfigError("NOTIFY_INTERVAL must be at least 15 seconds")
+    motion = _float(source, "MOTION_DELAY", 0.35)
+    if not 0 <= motion <= 2:
+        raise ConfigError("MOTION_DELAY must be between 0 and 2 seconds")
     db_path = Path((source.get("DB_PATH") or "data/gravix.sqlite3").strip())
     return Settings(
         bot_token=token,
         admin_ids=_admin_ids(source),
         db_path=db_path,
         providers=_providers(source),
-        free_limit=free,
-        premium_limit=premium,
         notify_interval=interval,
         throttle_seconds=_float(source, "THROTTLE_SECONDS", 0.8),
         custom_emoji=_custom_emoji(source),
         referral_bonus=max(0, _int(source, "REFERRAL_BONUS", 1)),
         admin_username=(source.get("ADMIN_USERNAME") or ADMIN_USERNAME).strip().lstrip("@") or ADMIN_USERNAME,
+        motion_delay=motion,
     )
 
 

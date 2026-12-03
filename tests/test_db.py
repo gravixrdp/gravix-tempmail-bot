@@ -175,5 +175,8 @@ async def test_migrate_adds_referral_columns_to_an_old_database(tmp_path):
     await old.migrate()
     cur = await old.conn.execute("PRAGMA table_info(users)")
     columns = {row["name"] for row in await cur.fetchall()}
-    assert {"referred_by", "referral_bonus"} <= columns
+    assert {"referred_by", "referral_bonus", "points", "points_earned", "points_spent"} <= columns
+    cur = await old.conn.execute("PRAGMA table_info(mailboxes)")
+    columns = {row["name"] for row in await cur.fetchall()}
+    assert "expires_at" in columns
     await old.close()

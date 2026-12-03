@@ -7,6 +7,8 @@ from typing import Any
 
 import aiosqlite
 
+from . import economy
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 
@@ -21,6 +23,9 @@ CREATE TABLE IF NOT EXISTS users (
     inboxes_created INTEGER NOT NULL DEFAULT 0,
     referred_by     INTEGER,
     referral_bonus  INTEGER NOT NULL DEFAULT 0,
+    points          INTEGER NOT NULL DEFAULT 3,
+    points_earned   INTEGER NOT NULL DEFAULT 3,
+    points_spent    INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL,
     last_seen       TEXT NOT NULL
 );
@@ -40,6 +45,7 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     notify       INTEGER NOT NULL DEFAULT 1,
     active       INTEGER NOT NULL DEFAULT 1,
     created_at   TEXT NOT NULL,
+    expires_at   TEXT,
     last_checked TEXT
 );
 
@@ -114,6 +120,7 @@ class Database:
     async def migrate(self) -> None:
         await self.conn.executescript(SCHEMA)
         await self._ensure_user_columns()
+        await self._ensure_mailbox_columns()
         await self.conn.commit()
 
     async def _ensure_user_columns(self) -> None:
@@ -123,9 +130,25 @@ class Database:
         for name, ddl in (
             ("referred_by", "INTEGER"),
             ("referral_bonus", "INTEGER NOT NULL DEFAULT 0"),
+            ("points", f"INTEGER NOT NULL DEFAULT {economy.SIGNUP_POINTS}"),
+            ("points_earned", f"INTEGER NOT NULL DEFAULT {economy.SIGNUP_POINTS}"),
+            ("points_spent", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in existing:
                 await self.conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
+
+    async def _ensure_mailbox_columns(self) -> None:
+        cur = await self.conn.execute("PRAGMA table_info(mailboxes)")
+        existing = {row["name"] for row in await cur.fetchall()}
+        if "expires_at" not in existing:
+            await self.conn.execute("ALTER TABLE mailboxes ADD COLUMN expires_at TEXT")
+        await self.conn.execute(
+            """
+            UPDATE mailboxes
+            SET expires_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', datetime(created_at, '+4 hours'))
+            WHERE expires_at IS NULL
+            """
+        )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -202,6 +225,43 @@ class Database:
             (amount, referrer_id),
         )
         await self.conn.commit()
+        await self.grant_points(referrer_id, amount, reason="referral")
+
+    async def grant_points(self, tg_id: int, amount: int, reason: str = "bonus") -> None:
+        if amount <= 0:
+            return
+        await self.conn.execute(
+            "UPDATE users SET points = points + ?, points_earned = points_earned + ? WHERE tg_id = ?",
+            (amount, amount, tg_id),
+        )
+        await self.conn.commit()
+        await self.log_event("points.earn", f"{amount} - {reason}", tg_id)
+
+    async def spend_points(self, tg_id: int, amount: int, reason: str = "inbox") -> bool:
+        """Charge the wallet atomically; False means the balance was too low."""
+        cur = await self.conn.execute(
+            """
+            UPDATE users SET points = points - ?, points_spent = points_spent + ?
+            WHERE tg_id = ? AND points >= ?
+            """,
+            (amount, amount, tg_id, amount),
+        )
+        await self.conn.commit()
+        if not cur.rowcount:
+            return False
+        await self.log_event("points.spend", f"{amount} - {reason}", tg_id)
+        return True
+
+    async def points_history(self, tg_id: int, limit: int = 5) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM events
+            WHERE actor = ? AND kind IN ('points.earn', 'points.spend')
+            ORDER BY id DESC LIMIT ?
+            """,
+            (tg_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
 
     async def referral_stats(self, tg_id: int) -> tuple[int, int]:
         cur = await self.conn.execute(
@@ -237,8 +297,8 @@ class Database:
             """
             INSERT INTO mailboxes
                 (tg_id, address, local_part, domain, provider, password, token, token_at,
-                 provider_id, notify, created_at, last_checked)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 provider_id, notify, created_at, expires_at, last_checked)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tg_id,
@@ -250,8 +310,9 @@ class Database:
                 token,
                 now if token else None,
                 provider_id,
-                1 if notify else 0,
+                int(notify),
                 now,
+                economy.expires_from(now),
                 now,
             ),
         )
@@ -266,13 +327,22 @@ class Database:
 
     async def mailboxes_for(self, tg_id: int) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
-            "SELECT * FROM mailboxes WHERE tg_id = ? AND active = 1 ORDER BY id DESC", (tg_id,)
+            """
+            SELECT * FROM mailboxes
+            WHERE tg_id = ? AND active = 1 AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY id DESC
+            """,
+            (tg_id, utcnow()),
         )
         return [dict(r) for r in await cur.fetchall()]
 
     async def mailbox_count(self, tg_id: int) -> int:
         cur = await self.conn.execute(
-            "SELECT COUNT(*) AS c FROM mailboxes WHERE tg_id = ? AND active = 1", (tg_id,)
+            """
+            SELECT COUNT(*) AS c FROM mailboxes
+            WHERE tg_id = ? AND active = 1 AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            (tg_id, utcnow()),
         )
         row = await cur.fetchone()
         return int(row["c"]) if row else 0
@@ -303,13 +373,25 @@ class Database:
         cur = await self.conn.execute(
             """
             SELECT * FROM mailboxes
-            WHERE active = 1 AND notify = 1
+            WHERE active = 1 AND notify = 1 AND (expires_at IS NULL OR expires_at > ?)
             ORDER BY COALESCE(last_checked, '') ASC
             LIMIT ?
             """,
-            (limit,),
+            (utcnow(), limit),
         )
         return [dict(r) for r in await cur.fetchall()]
+
+    async def expire_mailboxes(self) -> int:
+        """Close every inbox whose four-hour clock ran out."""
+        cur = await self.conn.execute(
+            """
+            UPDATE mailboxes SET active = 0
+            WHERE active = 1 AND expires_at IS NOT NULL AND expires_at <= ?
+            """,
+            (utcnow(),),
+        )
+        await self.conn.commit()
+        return int(cur.rowcount or 0)
 
     # messages --------------------------------------------------------------
     async def store_message(
@@ -440,6 +522,7 @@ class Database:
             ("messages", "SELECT COUNT(*) AS c FROM messages"),
             ("today_users", "SELECT COUNT(*) AS c FROM users WHERE created_at >= ?"),
             ("today_messages", "SELECT COUNT(*) AS c FROM messages WHERE received_at >= ?"),
+            ("points_out", "SELECT COALESCE(SUM(points), 0) AS c FROM users"),
         )
         today = dt.datetime.now(dt.UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         today_iso = today.isoformat(timespec="seconds")

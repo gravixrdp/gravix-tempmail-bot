@@ -83,12 +83,16 @@ def dock_kb(is_admin: bool) -> ReplyKeyboardMarkup:
     )
 
 
-def new_inbox_kb() -> InlineKeyboardMarkup:
+def new_inbox_kb(
+    random_cost: int = 1,
+    custom_cost: int = 5,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
-        _btn(f"{d.plain('plus')}  Random address", MenuCB(view="create")),
-        _btn(f"{d.plain('pen')}  Custom name", MenuCB(view="custom")),
+        _btn(f"{d.plain('bolt')}  Random · {random_cost} pt", MenuCB(view="create")),
+        _btn(f"{d.plain('pen')}  Your name · {custom_cost} pts", MenuCB(view="custom")),
     )
+    kb.row(_btn(f"{d.plain('points')}  Points wallet", MenuCB(view="wallet")))
     return kb.as_markup()
 
 
@@ -185,6 +189,16 @@ def settings_kb(user: dict[str, Any]) -> InlineKeyboardMarkup:
         kb.row(_btn(f"{d.plain('live')}  Alerts: on → turn off", MenuCB(view="toggle_notify")))
     else:
         kb.row(_btn(f"{d.plain('idle')}  Alerts: off → turn on", MenuCB(view="toggle_notify")))
+    kb.row(_btn(f"{d.plain('points')}  Points wallet", MenuCB(view="wallet")))
+    return kb.as_markup()
+
+
+def wallet_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        _btn(f"{d.plain('gift')}  Refer & earn +1", MenuCB(view="refer")),
+        _btn(f"{d.plain('plus')}  New inbox", MenuCB(view="create")),
+    )
     return kb.as_markup()
 
 
@@ -194,7 +208,7 @@ def retry_create() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-SHARE_TEXT = "GRAVIX Mail — a real disposable inbox inside Telegram. Free, no sign-up."
+SHARE_TEXT = "GRAVIX Mail — a real disposable inbox inside Telegram. 3 free points, 4-hour inboxes."
 
 
 def refer_kb(link: str) -> InlineKeyboardMarkup:
@@ -209,11 +223,11 @@ def refer_kb(link: str) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def limit_kb() -> InlineKeyboardMarkup:
+def points_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
-        _btn(f"{d.plain('inbox')}  My inboxes", MenuCB(view="inboxes")),
-        _btn(f"{d.plain('gift')}  Refer & earn", MenuCB(view="refer")),
+        _btn(f"{d.plain('gift')}  Refer & earn +1", MenuCB(view="refer")),
+        _btn(f"{d.plain('points')}  Wallet", MenuCB(view="wallet")),
     )
     kb.row(_btn(f"{d.plain('premium')}  Premium", MenuCB(view="premium")))
     return kb.as_markup()

@@ -41,6 +41,7 @@ async def notifier_loop(
 
 
 async def run_cycle(bot: Bot, db: Database, service: MailboxService) -> None:
+    await db.expire_mailboxes()
     boxes = await db.poll_mailboxes(BATCH)
     for box in boxes:
         user = await db.get_user(box["tg_id"])

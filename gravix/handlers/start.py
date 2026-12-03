@@ -8,8 +8,8 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
+from .. import economy, texts
 from .. import keyboards as kbd
-from .. import texts
 from ..config import Settings
 from ..db import Database
 from ..keyboards import MenuCB
@@ -38,8 +38,16 @@ async def refer_screen(bot, db: Database, settings: Settings, tg_id: int):
     link = f"https://t.me/{username}?start={REFERRAL_PREFIX}{tg_id}"
     invited, bonus = await db.referral_stats(tg_id)
     return (
-        texts.refer_text(link, invited, bonus, settings.referral_bonus, settings.free_limit),
+        texts.refer_text(link, invited, bonus, max(1, settings.referral_bonus)),
         kbd.refer_kb(link),
+    )
+
+
+def _welcome(user: dict, settings: Settings) -> str:
+    return texts.welcome(
+        user["first_name"] or "",
+        economy.wallet(user),
+        settings.notify_interval,
     )
 
 
@@ -71,9 +79,9 @@ async def on_start(
     boxes = await db.mailboxes_for(db_user["tg_id"])
     markup = common.dock(settings, db_user["tg_id"])
     if boxes:
-        text = await common.home_text(db, service, db_user)
+        text = await common.home_text(db, db_user)
     else:
-        text = texts.welcome(db_user["first_name"] or "", settings.free_limit, settings.notify_interval)
+        text = _welcome(db_user, settings)
     await message.answer(text, reply_markup=markup)
     if referrer_id is not None:
         text, markup = await refer_screen(message.bot, db, settings, db_user["tg_id"])
@@ -89,7 +97,7 @@ async def on_menu(
     db_user: dict,
 ) -> None:
     await message.answer(
-        await common.home_text(db, service, db_user),
+        await common.home_text(db, db_user),
         reply_markup=common.dock(settings, db_user["tg_id"]),
     )
 
@@ -98,10 +106,8 @@ async def on_menu(
 async def on_help(message: Message, settings: Settings, db_user: dict) -> None:
     await message.answer(
         texts.help_text(
-            settings.free_limit,
-            settings.premium_limit,
-            settings.notify_interval,
-            settings.admin_username,
+            interval=settings.notify_interval,
+            admin_username=settings.admin_username,
         ),
         reply_markup=common.dock(settings, db_user["tg_id"]),
     )
@@ -127,33 +133,30 @@ async def on_nav(
     if label == kbd.NAV_HOME:
         boxes = await db.mailboxes_for(tg_id)
         if boxes:
-            text = await common.home_text(db, service, db_user)
+            text = await common.home_text(db, db_user)
         else:
-            text = texts.welcome(db_user["first_name"] or "", settings.free_limit, settings.notify_interval)
+            text = _welcome(db_user, settings)
         await message.answer(text, reply_markup=common.dock(settings, tg_id))
     elif label == kbd.NAV_NEW:
-        await message.answer(texts.new_inbox_prompt(), reply_markup=kbd.new_inbox_kb())
+        await message.answer(
+            texts.new_inbox_prompt(economy.wallet(db_user)),
+            reply_markup=kbd.new_inbox_kb(economy.RANDOM_COST, economy.CUSTOM_COST),
+        )
     elif label == kbd.NAV_INBOXES:
         text, markup = await mailbox.list_card(db, tg_id)
         await message.answer(text, reply_markup=markup)
     elif label == kbd.NAV_SETTINGS:
         await message.answer(texts.settings_text(db_user), reply_markup=kbd.settings_kb(db_user))
     elif label == kbd.NAV_PREMIUM:
-        await message.answer(
-            texts.premium_text(
-                settings.free_limit, settings.premium_limit, settings.admin_username
-            )
-        )
+        await message.answer(texts.premium_text(settings.admin_username))
     elif label == kbd.NAV_REFER:
         text, markup = await refer_screen(message.bot, db, settings, tg_id)
         await message.answer(text, reply_markup=markup)
     elif label == kbd.NAV_HELP:
         await message.answer(
             texts.help_text(
-                settings.free_limit,
-                settings.premium_limit,
-                settings.notify_interval,
-                settings.admin_username,
+                interval=settings.notify_interval,
+                admin_username=settings.admin_username,
             )
         )
     elif label == kbd.NAV_ADMIN:
@@ -173,7 +176,7 @@ async def on_home(
     db_user: dict,
 ) -> None:
     await call.answer()
-    await common.edit(call, await common.home_text(db, service, db_user))
+    await common.edit(call, await common.home_text(db, db_user))
 
 
 @router.callback_query(MenuCB.filter(F.view == "help"))
@@ -182,10 +185,8 @@ async def on_help_button(call: CallbackQuery, settings: Settings) -> None:
     await common.edit(
         call,
         texts.help_text(
-            settings.free_limit,
-            settings.premium_limit,
-            settings.notify_interval,
-            settings.admin_username,
+            interval=settings.notify_interval,
+            admin_username=settings.admin_username,
         ),
     )
 
@@ -193,10 +194,7 @@ async def on_help_button(call: CallbackQuery, settings: Settings) -> None:
 @router.callback_query(MenuCB.filter(F.view == "premium"))
 async def on_premium(call: CallbackQuery, settings: Settings) -> None:
     await call.answer()
-    await common.edit(
-        call,
-        texts.premium_text(settings.free_limit, settings.premium_limit, settings.admin_username),
-    )
+    await common.edit(call, texts.premium_text(settings.admin_username))
 
 
 @router.callback_query(MenuCB.filter(F.view == "refer"))
@@ -204,6 +202,14 @@ async def on_refer(call: CallbackQuery, db: Database, settings: Settings, db_use
     await call.answer()
     text, markup = await refer_screen(call.bot, db, settings, db_user["tg_id"])
     await common.edit(call, text, markup)
+
+
+@router.callback_query(MenuCB.filter(F.view == "wallet"))
+async def on_wallet(call: CallbackQuery, db: Database, db_user: dict) -> None:
+    user = await db.get_user(db_user["tg_id"]) or db_user
+    history = await db.points_history(db_user["tg_id"])
+    await call.answer()
+    await common.edit(call, texts.wallet_text(user, history), kbd.wallet_kb())
 
 
 @router.callback_query(MenuCB.filter(F.view == "settings"))
