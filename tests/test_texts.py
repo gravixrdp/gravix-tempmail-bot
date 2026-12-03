@@ -150,3 +150,15 @@ def test_truncate_keeps_words_and_human_size():
     assert truncate("short", 12) == "short"
     assert human_size(2048) == "2 KB"
     assert human_size(0) == "unknown size"
+
+
+def test_wallet_history_separates_spends_from_earns():
+    user = {"points": 2, "points_earned": 3, "points_spent": 1}
+    history = [
+        {"kind": "points.spend", "detail": "1 - inbox", "created_at": "2026-12-03T05:00:00+00:00"},
+        {"kind": "points.earn", "detail": "1 - referral", "created_at": "2026-12-03T04:00:00+00:00"},
+    ]
+    text = texts.wallet_text(user, history)
+    assert "⊖ 1 · inbox" in text
+    assert "⊕ 1 · referral" in text
+    assert "⊕ 1 - inbox" not in text

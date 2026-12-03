@@ -87,6 +87,10 @@ async def _render_card(call: CallbackQuery, db: Database, box: dict, settings: S
 async def create_random(
     call: CallbackQuery, service: MailboxService, settings: Settings, db_user: dict
 ) -> None:
+    if not economy.can_afford(db_user, custom=False):
+        await call.answer("Not enough points", show_alert=True)
+        await common.edit(call, texts.error_text("points"), kbd.points_kb())
+        return
     await call.answer("Creating your inbox")
     await _animate(call, settings)
     try:
@@ -101,6 +105,9 @@ async def create_random(
 async def new_command(
     message: Message, service: MailboxService, settings: Settings, db_user: dict
 ) -> None:
+    if not economy.can_afford(db_user, custom=False):
+        await message.answer(texts.error_text("points"), reply_markup=kbd.points_kb())
+        return
     note = await _animate_message(message, settings)
     try:
         box = await service.create(user=db_user)
@@ -157,6 +164,10 @@ async def pick_domain(
     if not local:
         await call.answer("Start again, please", show_alert=True)
         await common.edit(call, texts.no_mailboxes())
+        return
+    if not economy.can_afford(db_user, custom=True):
+        await call.answer("Not enough points", show_alert=True)
+        await common.edit(call, texts.error_text("points"), kbd.points_kb())
         return
     await call.answer("Creating your inbox")
     await _animate(call, settings, custom=True)

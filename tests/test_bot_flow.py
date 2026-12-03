@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 from types import SimpleNamespace
 
@@ -76,17 +77,25 @@ class Recorder(BaseSession):
 
 
 @pytest.fixture
-def harness(settings: Settings, db: Database, pool: ProviderPool, service: MailboxService):
-    import importlib
+def harness_factory(db: Database, pool: ProviderPool, service: MailboxService):
+    def build(settings: Settings) -> SimpleNamespace:
+        import importlib
 
-    from gravix import handlers as handler_pkg
+        from gravix import handlers as handler_pkg
 
-    for name in ("start", "mailbox", "admin", "fallback"):
-        importlib.reload(getattr(handler_pkg, name))
-    bot = create_bot(settings)
-    bot.session = Recorder()
-    dp = build_dispatcher(settings, db, service, pool)
-    return SimpleNamespace(bot=bot, dp=dp, rec=bot.session)
+        for name in ("start", "mailbox", "admin", "fallback"):
+            importlib.reload(getattr(handler_pkg, name))
+        bot = create_bot(settings)
+        bot.session = Recorder()
+        dp = build_dispatcher(settings, db, service, pool)
+        return SimpleNamespace(bot=bot, dp=dp, rec=bot.session)
+
+    return build
+
+
+@pytest.fixture
+def harness(harness_factory, settings: Settings):
+    return harness_factory(settings)
 
 
 def make_message(tg_id: int, text: str) -> Message:
@@ -311,3 +320,29 @@ async def test_dock_taps_open_screens_from_any_state(harness):
     sent = harness.rec.last("SendMessage")
     assert dock_of(sent) == [list(row) for row in DOCK_ROWS]
     assert "G R A V I X" in sent.text
+
+
+@pytest.mark.asyncio
+async def test_empty_wallet_skips_the_creation_animation(harness_factory, settings, db):
+    quick = harness_factory(dataclasses.replace(settings, motion_delay=0.05))
+    await feed(quick, make_message(GUEST_ID, "/start"), update_id=1)
+    await db.spend_points(GUEST_ID, 3, reason="test drain")
+    await feed(
+        quick,
+        make_callback(GUEST_ID, MenuCB(view="create").pack(), make_tap(GUEST_ID, "/start")),
+        update_id=2,
+    )
+    edits = quick.rec.texts("EditMessageText")
+    assert len(edits) == 1
+    assert "Not enough points" in edits[0]
+    assert not any("Building your inbox" in text for text in quick.rec.texts())
+
+
+@pytest.mark.asyncio
+async def test_empty_wallet_skips_the_animation_on_new_command(harness_factory, settings, db):
+    quick = harness_factory(dataclasses.replace(settings, motion_delay=0.05))
+    await feed(quick, make_message(GUEST_ID, "/start"), update_id=1)
+    await db.spend_points(GUEST_ID, 3, reason="test drain")
+    await feed(quick, make_message(GUEST_ID, "/new"), update_id=2)
+    assert "Not enough points" in quick.rec.last("SendMessage").text
+    assert not any("Building your inbox" in text for text in quick.rec.texts())

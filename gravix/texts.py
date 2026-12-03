@@ -157,14 +157,21 @@ def premium_text(admin_username: str = "") -> str:
     )
 
 
+def _activity_row(item: dict[str, Any]) -> str:
+    grown = item.get("kind") == "points.earn"
+    glyph = d.glyph("earn" if grown else "spend")
+    detail = str(item.get("detail") or ("points earned" if grown else "points spent"))
+    amount, _, reason = detail.partition(" - ")
+    body = f"{amount} {d.SEP} {reason}" if reason else detail
+    stamp = human_ago(item.get("created_at"))
+    return f"{glyph} {d.esc(body)} {d.MUTED[0]}{stamp}{d.MUTED[1]}"
+
+
 def wallet_text(user: dict[str, Any], history: Sequence[dict[str, Any]] = ()) -> str:
     points = economy.wallet(user)
     earned = int(user.get("points_earned") or 0)
     spent = int(user.get("points_spent") or 0)
-    rows = [
-        f"{d.glyph('earn')} {d.esc(item.get('detail') or 'earned')} {d.MUTED[0]}{human_ago(item.get('created_at'))}{d.MUTED[1]}"
-        for item in history
-    ]
+    rows = [_activity_row(item) for item in history]
     activity = "\n".join(rows) if rows else d.footer("No movement yet.")
     return d.joined(
         (
