@@ -72,12 +72,12 @@ class MailboxService:
 
     # provisioning ----------------------------------------------------------
     async def domains(self) -> list[str]:
-        _, names = await self._pick()
+        _, names = await self._pick(private=True)
         return names
 
-    async def _pick(self):
+    async def _pick(self, *, private: bool = False):
         try:
-            return await self.pool.pick()
+            return await self.pool.pick(private=private)
         except ProviderError as exc:
             raise _from_provider(exc) from exc
 
@@ -91,7 +91,7 @@ class MailboxService:
         local: str | None = None,
         domain: str | None = None,
     ) -> dict[str, Any]:
-        client, names = await self._pick()
+        client, names = await self._pick(private=local is not None)
         if domain is not None and domain not in names:
             raise MailboxError("domain")
 
@@ -143,7 +143,7 @@ class MailboxService:
         """Creates the account, hopping to the next provider when one throttles or drops."""
         last: ProviderError | None = None
         for _ in range(max(1, len(self.pool.keys))):
-            client, names = await self._pick()
+            client, names = await self._pick(private=custom)
             if domain is not None and domain not in names:
                 raise MailboxError("domain")
             chosen_domain = domain or secrets.choice(names)

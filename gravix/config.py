@@ -21,12 +21,17 @@ class ProviderSpec:
     base_url: str
     label: str
     kind: str = "mailtm"
+    token: str = ""
+    domain: str = ""
 
 
 PROVIDER_CATALOG: dict[str, ProviderSpec] = {
     "mail.tm": ProviderSpec("mail.tm", "https://api.mail.tm", "Mail.TM"),
     "maildrop.cc": ProviderSpec("maildrop.cc", "https://api.maildrop.cc", "Maildrop", kind="maildrop"),
     "mail.gw": ProviderSpec("mail.gw", "https://api.mail.gw", "Mail.GW"),
+    "mailinator": ProviderSpec(
+        "mailinator", "https://api.mailinator.com", "Mailinator", kind="mailinator"
+    ),
 }
 
 
@@ -83,7 +88,7 @@ def _admin_ids(env: Mapping[str, str]) -> frozenset[int]:
 
 
 def _providers(env: Mapping[str, str]) -> tuple[ProviderSpec, ...]:
-    raw = (env.get("PROVIDERS") or "mail.tm,maildrop.cc,mail.gw").strip()
+    raw = (env.get("PROVIDERS") or "mail.tm,maildrop.cc").strip()
     keys = [part.strip() for part in raw.split(",") if part.strip()]
     specs: list[ProviderSpec] = []
     for key in keys:
@@ -91,6 +96,22 @@ def _providers(env: Mapping[str, str]) -> tuple[ProviderSpec, ...]:
         if spec is None:
             raise ConfigError(
                 f"Unknown provider {key!r}. Known: {', '.join(sorted(PROVIDER_CATALOG))}"
+            )
+        if spec.kind == "mailinator":
+            token = (env.get("MAILINATOR_TOKEN") or "").strip()
+            if not token:
+                raise ConfigError(
+                    "MAILINATOR_TOKEN is missing. Read every inbox on your Mailinator team, "
+                    "so the API needs the team token: Team Settings -> API Token, then save it "
+                    "in the Vault as MAILINATOR_TOKEN."
+                )
+            spec = ProviderSpec(
+                spec.key,
+                spec.base_url,
+                spec.label,
+                spec.kind,
+                token,
+                (env.get("MAILINATOR_DOMAIN") or "").strip(),
             )
         if spec not in specs:
             specs.append(spec)

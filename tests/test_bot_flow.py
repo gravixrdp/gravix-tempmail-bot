@@ -14,6 +14,7 @@ from gravix.app import build_dispatcher, create_bot
 from gravix.config import Settings
 from gravix.db import Database
 from gravix.keyboards import (
+    ADMIN_PROVIDERS,
     ADMIN_USERS,
     BOX_DELETE,
     BOX_SYNC,
@@ -276,6 +277,16 @@ async def test_admin_console_opens_for_the_owner(harness):
     sent = harness.rec.last("SendMessage")
     assert "Admin console" in sent.text
     assert ADMIN_USERS in labels_of(sent)
+
+
+@pytest.mark.asyncio
+async def test_admin_providers_button_probes_and_reports_the_domain(harness):
+    await feed(harness, make_message(ADMIN_ID, "/admin"), update_id=1)
+    await feed(harness, make_message(ADMIN_ID, ADMIN_PROVIDERS), update_id=2)
+    sent = harness.rec.last("SendMessage")
+    assert "Providers" in sent.text
+    assert "1 of 1 live" in sent.text
+    assert "gravix.test" in sent.text
 
 
 @pytest.mark.asyncio

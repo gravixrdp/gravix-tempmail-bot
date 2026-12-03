@@ -14,6 +14,12 @@ from ..db import Database
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 
+async def typing(message: Message) -> None:
+    """Show the typing hint while a slow admin probe runs."""
+    with suppress(Exception):
+        await message.bot.send_chat_action(message.chat.id, "typing")
+
+
 async def send(message: Message, text: str, markup: ReplyKeyboardMarkup | None = None) -> Message:
     """Every screen goes out the same way: a card, and the dock under it."""
     return await message.answer(text, reply_markup=markup, link_preview_options=NO_PREVIEW)

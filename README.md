@@ -39,7 +39,7 @@ Every control lives in the persistent keyboard at the bottom of the chat — no 
 - **Wallet** — balance, earned/spent totals, prices and recent activity.
 - **Refer & earn** — one point per friend, credited the moment they open the bot.
 - **Expiry** — a sweep runs before every update and each poll, so an expired inbox disappears from lists, stops alerting and cannot be opened.
-- **Admin console** — stats with points held, the full user list straight away (name, id, wallet, page by page), a card per user with `✚1 / ✚5 / ✚10 / ✎ Custom` points, premium and ban, broadcast with preview, maintenance mode, event log, and a design gallery of all 18 screen states.
+- **Admin console** — stats with points held, the full user list straight away (name, id, wallet, page by page), a card per user with `✚1 / ✚5 / ✚10 / ✎ Custom` points, premium and ban, a live **Providers** card (probes every provider in parallel: up/down, its domains, latency, cooldown), broadcast with preview, maintenance mode, event log, and a design gallery of all 18 screen states.
 - **Guardrails** — per-user throttle, admin-only commands, banned-user check, rate-limit and outage errors translated into friendly copy, provider failover on 429/5xx.
 
 ## Commands
@@ -79,6 +79,8 @@ All values come from the environment (`.env` is loaded automatically):
 | `MOTION_DELAY` | `0.35` | Seconds per creation frame; `0` disables the animation |
 | `THROTTLE_SECONDS` | `0.8` | Minimum gap between two actions from one user |
 | `PROVIDERS` | `mail.tm,maildrop.cc,mail.gw` | Provider order, first is preferred |
+| `MAILINATOR_TOKEN` | — | Team API token; only needed when `mailinator` is in `PROVIDERS` |
+| `MAILINATOR_DOMAIN` | discovered | Private domain to hand out; read from the token when empty |
 | `REFERRAL_BONUS` | `1` | Points credited per successful referral |
 | `ADMIN_USERNAME` | `Dravonn` | Shown on the premium/help screens |
 | `CUSTOM_EMOJI` | `{}` | JSON map of `{"key": telegram_custom_emoji_id}` for premium emoji slots |
@@ -93,7 +95,7 @@ gravix/app.py             bot + dispatcher wiring, middleware, command menu
 gravix/config.py          env settings, provider catalog, validation
 gravix/economy.py         the wallet contract: prices, 3 free points, 4h TTL, referral
 gravix/db.py              SQLite schema + queries (users, boxes, points ledger, events)
-gravix/providers.py       mail.tm / maildrop / mail.gw clients, parsing, pool with failover
+gravix/providers.py       mail.tm / maildrop / mail.gw / mailinator clients, parsing, pool with failover
 gravix/services.py        use cases: create (charged), list, refresh, read, delete, stats
 gravix/handlers/          start, mailbox, admin, fallback routers
 gravix/keyboards.py       one persistent bottom dock: navigation, choices, actions

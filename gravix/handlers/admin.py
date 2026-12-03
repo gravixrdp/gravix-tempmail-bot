@@ -22,6 +22,7 @@ from .. import economy, screens, texts
 from .. import keyboards as kbd
 from ..config import Settings
 from ..db import Database
+from ..providers import ProviderPool
 from ..states import AdminFlow
 from . import common
 
@@ -297,6 +298,28 @@ async def design_gallery(
         return
     for label, body in texts.design_gallery():
         await common.send(message, f"{d.label(label)}\n{d.rule()}\n\n{body}")
+
+
+@router.message(F.text == kbd.ADMIN_PROVIDERS)
+async def show_providers(
+    message: Message,
+    db: Database,
+    settings: Settings,
+    db_user: dict,
+    pool: ProviderPool,
+    state: FSMContext,
+) -> None:
+    if not _allowed(settings, db_user["tg_id"]):
+        return
+    await state.clear()
+    await common.typing(message)
+    rows = await pool.health()
+    await db.set_screen(db_user["tg_id"], screens.EVENTS)
+    await common.send(
+        message,
+        texts.admin_providers(rows),
+        _dock(settings, db_user["tg_id"], await _maintenance_on(db)),
+    )
 
 
 @router.message(F.text == kbd.ADMIN_BROADCAST)

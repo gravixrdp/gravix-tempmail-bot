@@ -71,6 +71,7 @@ NOTIFY_LABELS = frozenset({NOTIFY_ON, NOTIFY_OFF})
 
 ADMIN_USERS = "▦ Users"
 ADMIN_EVENTS = "◷ Events"
+ADMIN_PROVIDERS = "● Providers"
 ADMIN_BROADCAST = "✉ Broadcast"
 ADMIN_DESIGN = "◈ Design"
 ADMIN_MAINTENANCE_ON = "⬢ Maintenance off"
@@ -79,6 +80,7 @@ ADMIN_LABELS = frozenset(
     {
         ADMIN_USERS,
         ADMIN_EVENTS,
+        ADMIN_PROVIDERS,
         ADMIN_BROADCAST,
         ADMIN_DESIGN,
         ADMIN_MAINTENANCE_ON,
@@ -153,8 +155,8 @@ def dock_kb(
         )
     if admin:
         rows.append([ADMIN_USERS, ADMIN_EVENTS])
-        rows.append([ADMIN_BROADCAST, ADMIN_DESIGN])
-        rows.append([ADMIN_MAINTENANCE_ON if maintenance else ADMIN_MAINTENANCE_OFF])
+        rows.append([ADMIN_PROVIDERS, ADMIN_BROADCAST])
+        rows.append([ADMIN_DESIGN, ADMIN_MAINTENANCE_ON if maintenance else ADMIN_MAINTENANCE_OFF])
     rows.extend(list(row) for row in NAV_ROWS)
     rows.append([NAV_HELP, NAV_ADMIN] if is_admin else [NAV_HELP])
     return ReplyKeyboardMarkup(

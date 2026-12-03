@@ -612,6 +612,33 @@ def admin_user(user: dict[str, Any], boxes: int, points: int) -> str:
     )
 
 
+def admin_providers(rows: Sequence[dict[str, Any]]) -> str:
+    if not rows:
+        return d.joined((f"{d.glyph('stats')} {d.label('Providers')}", d.rule(), "No provider is configured."))
+    live = sum(1 for row in rows if row["up"])
+    lines = []
+    for row in rows:
+        if row["up"]:
+            head = f"{d.glyph('check')} <b>{d.esc(row['label'])}</b> {d.MUTED[0]}live · {row['ms']} ms{d.MUTED[1]}"
+            body = d.mono(", ".join(row["domains"]) or "—")
+        else:
+            state = row["code"] or "down"
+            if row.get("cooling"):
+                state += f" · resting {row['cooling']}s"
+            head = f"{d.glyph('idle')} <b>{d.esc(row['label'])}</b> {d.MUTED[0]}down · {state}{d.MUTED[1]}"
+            body = d.mono("waiting for the next probe")
+        lines.append(f"{head}\n   {body}")
+    return d.joined(
+        (
+            f"{d.glyph('stats')} {d.label('Providers')} {d.SEP} {d.MUTED[0]}{live} of {len(rows)} live{d.MUTED[1]}",
+            d.rule(),
+            "\n\n".join(lines),
+            d.rule(),
+            d.footer("Tap ● Providers below to probe again. A failed provider rests before the next try."),
+        )
+    )
+
+
 def admin_events(events: Sequence[dict[str, Any]]) -> str:
     if not events:
         return d.joined((f"{d.glyph('stats')} {d.label('Event log')}", d.rule(), "Nothing recorded yet."))

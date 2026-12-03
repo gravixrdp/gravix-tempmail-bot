@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -248,6 +249,9 @@ class MailClient:
                 names.append(name)
         return names
 
+    async def probe(self) -> list[str]:
+        return await self.domains()
+
     async def create_account(self, address: str, password: str) -> dict[str, Any]:
         payload = await self._request(
             "POST", "/accounts", payload={"address": address, "password": password}
@@ -324,7 +328,7 @@ def _maildrop_local(token: str) -> str:
     return token[len(_MD_PREFIX):]
 
 
-def _maildrop_time(raw: Any) -> str:
+def _header_time(raw: Any) -> str:
     text = _text(raw).strip()
     if not text:
         return ""
@@ -345,7 +349,7 @@ def _maildrop_summary(row: Mapping[str, Any]) -> MessageSummary:
         sender_name=name,
         subject=_text(row.get("subject")),
         intro="",
-        received_at=_maildrop_time(row.get("date")),
+        received_at=_header_time(row.get("date")),
         seen=False,
         has_attachments=False,
     )
@@ -465,6 +469,12 @@ class MaildropClient:
     async def domains(self) -> list[str]:
         return [MAILDROP_DOMAIN]
 
+    async def probe(self) -> list[str]:
+        # The domain list is a constant, so the health check makes one real
+        # read against a throwaway mailbox to prove the API answers.
+        await self._graphql(_INBOX_QUERY, {"mailbox": "gravix-health-probe"})
+        return [MAILDROP_DOMAIN]
+
     async def create_account(self, address: str, password: str) -> dict[str, Any]:
         # Receiving starts the moment a sender writes to the address.
         return {"id": address, "address": address}
@@ -506,7 +516,223 @@ class MaildropClient:
         raise ProviderError("Maildrop cannot download attachments", code="not_found")
 
 
-MailboxClient = MailClient | MaildropClient
+# --- mailinator -----------------------------------------------------------
+# One team token reads every inbox on the team's private domain, so the token
+# is the credential and the local part is the inbox handle. There is no signup
+# call: an address is live the moment a sender writes to it.
+
+MAILINATOR_PRIVATE = "private"
+
+
+def _mailinator_local(address: str) -> str:
+    local = address.split("@", 1)[0].strip().lower()
+    if not local:
+        raise ProviderError("That inbox has no address", code="auth")
+    return local
+
+
+def _mailinator_summary(row: Mapping[str, Any]) -> MessageSummary:
+    raw_from = _text(row.get("from")) or _text(row.get("origfrom"))
+    name, address = email.utils.parseaddr(raw_from)
+    return MessageSummary(
+        id=_text(row.get("id")),
+        sender=address or raw_from,
+        sender_name=name,
+        subject=_text(row.get("subject")),
+        intro="",
+        received_at=_millis_time(row.get("time")),
+        seen=False,
+        has_attachments=False,
+    )
+
+
+def _millis_time(raw: Any) -> str:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _header_time(raw)
+    if value <= 0:
+        return ""
+    return dt.datetime.fromtimestamp(value / 1000, dt.UTC).isoformat(timespec="seconds")
+
+
+def _mailinator_detail(message_id: str, payload: Any) -> MessageDetail:
+    data = payload if isinstance(payload, Mapping) else {}
+    headers = {str(key).lower(): value for key, value in (data.get("headers") or {}).items()}
+    raw_from = _text(headers.get("from"))
+    name, address = email.utils.parseaddr(raw_from)
+    texts: list[str] = []
+    htmls: list[str] = []
+    for part in data.get("parts") or []:
+        if not isinstance(part, Mapping):
+            continue
+        part_headers = {
+            str(key).lower(): value for key, value in (part.get("headers") or {}).items()
+        }
+        if str(part.get("disposition") or "").lower() == "attachment":
+            continue
+        body = _text(part.get("body"))
+        if not body.strip():
+            continue
+        if "text/html" in _text(part_headers.get("content-type")).lower():
+            htmls.append(body)
+        else:
+            texts.append(body)
+    summary = MessageSummary(
+        id=message_id,
+        sender=address or raw_from,
+        sender_name=name,
+        subject=_text(headers.get("subject")),
+        intro="",
+        received_at=_header_time(headers.get("date")),
+        seen=False,
+        has_attachments=False,
+    )
+    return MessageDetail(
+        summary=summary,
+        text="\n\n".join(chunk.strip() for chunk in texts if chunk.strip()),
+        html=tuple(chunk for chunk in htmls if chunk.strip()),
+        attachments=(),
+    )
+
+
+class MailinatorClient:
+    """Mailinator REST v2 client, pointed at the team's private domain."""
+
+    def __init__(
+        self,
+        spec: ProviderSpec,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout: float = 25.0,
+        min_interval: float = 0.25,
+        rate_limit_wait: float = 1.0,
+        rate_limit_retries: int = 1,
+    ) -> None:
+        self.spec = spec
+        self._domain = spec.domain.strip().lower()
+        self._rate_limit_wait = rate_limit_wait
+        self._rate_limit_retries = rate_limit_retries
+        self._min_interval = min_interval
+        self._last_call = 0.0
+        self._client = httpx.AsyncClient(
+            base_url=spec.base_url,
+            timeout=timeout,
+            transport=transport,
+            headers={"Accept": "application/json", "User-Agent": "GravixMail/1.0"},
+        )
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def _pause(self) -> None:
+        wait = self._min_interval - (time.monotonic() - self._last_call)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self._last_call = time.monotonic()
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+    ) -> Any:
+        attempt = 0
+        while True:
+            await self._pause()
+            try:
+                response = await self._client.request(
+                    method, path, params=params, headers={"Authorization": self.spec.token}
+                )
+            except httpx.HTTPError as exc:
+                raise ProviderError(f"{self.spec.label} is unreachable", code="unavailable") from exc
+            if response.status_code == 429 and attempt < self._rate_limit_retries:
+                attempt += 1
+                await asyncio.sleep(_retry_after(response, self._rate_limit_wait))
+                continue
+            if response.status_code == 400 and not response.content.strip():
+                # A token Mailinator does not accept comes back as an empty 400.
+                raise ProviderError(
+                    f"{self.spec.label} did not accept the team token", code="auth", status=400
+                )
+            if response.status_code >= 400:
+                raise _status_error(self.spec.label, response)
+            if not response.content.strip():
+                return None
+            try:
+                return response.json()
+            except ValueError as exc:
+                raise ProviderError(f"{self.spec.label} sent no JSON", code="unavailable") from exc
+        raise ProviderError(f"{self.spec.label} is rate limiting", code="rate_limit", status=429)
+
+    async def domains(self) -> list[str]:
+        if self._domain:
+            return [self._domain]
+        payload = await self._request("GET", "/api/v2/domains")
+        rows = payload.get("domains") if isinstance(payload, Mapping) else payload
+        names: list[str] = []
+        for row in rows or []:
+            name = _text(row.get("domain")) if isinstance(row, Mapping) else _text(row)
+            name = name.strip().lower()
+            if name and name not in names:
+                names.append(name)
+        if not names:
+            raise ProviderError(
+                f"{self.spec.label} has no private domain on this team yet", code="config"
+            )
+        self._domain = names[0]
+        return names
+
+    async def probe(self) -> list[str]:
+        return await self.domains()
+
+    async def create_account(self, address: str, password: str) -> dict[str, Any]:
+        # Receiving starts the moment a sender writes to the address.
+        return {"id": _mailinator_local(address), "address": address}
+
+    async def login(self, address: str, password: str) -> str:
+        return _mailinator_local(address)
+
+    async def messages(self, token: str, page: int = 1) -> list[MessageSummary]:
+        payload = await self._request(
+            "GET",
+            f"/api/v2/domains/{MAILINATOR_PRIVATE}/inboxes/{quote(_mailinator_local(token), safe='')}",
+            params={"limit": 50, "sort": "descending", "page": max(1, page)},
+        )
+        rows = payload.get("msgs") if isinstance(payload, Mapping) else payload
+        if not isinstance(rows, list):
+            return []
+        return [_mailinator_summary(row) for row in rows if isinstance(row, Mapping)]
+
+    async def message(self, token: str, message_id: str) -> MessageDetail:
+        local = quote(_mailinator_local(token), safe="")
+        payload = await self._request(
+            "GET",
+            f"/api/v2/domains/{MAILINATOR_PRIVATE}/inboxes/{local}"
+            f"/messages/{quote(message_id, safe='')}",
+        )
+        if not isinstance(payload, Mapping):
+            raise ProviderError("That message is gone from the provider", code="not_found")
+        return _mailinator_detail(message_id, payload)
+
+    async def delete_message(self, token: str, message_id: str) -> None:
+        local = quote(_mailinator_local(token), safe="")
+        await self._request(
+            "DELETE",
+            f"/api/v2/domains/{MAILINATOR_PRIVATE}/inboxes/{local}"
+            f"/messages/{quote(message_id, safe='')}",
+        )
+
+    async def delete_account(self, account_id: str, token: str) -> None:
+        # The team's mail expires on its own; nothing to remove remotely.
+        return None
+
+    async def download(self, token: str, path: str, *, limit: int = 3_000_000) -> bytes:
+        raise ProviderError("Mailinator cannot download attachments", code="not_found")
+
+
+MailboxClient = MailClient | MaildropClient | MailinatorClient
 
 
 def _build_client(
@@ -518,6 +744,13 @@ def _build_client(
 ) -> MailboxClient:
     if spec.kind == "maildrop":
         return MaildropClient(
+            spec,
+            transport=transport,
+            min_interval=min_interval,
+            rate_limit_wait=rate_limit_wait,
+        )
+    if spec.kind == "mailinator":
+        return MailinatorClient(
             spec,
             transport=transport,
             min_interval=min_interval,
@@ -582,9 +815,16 @@ class ProviderPool:
         live = [self._clients[k] for k in self._order if self._down_until.get(k, 0) <= now]
         return live or [self._clients[k] for k in self._order]
 
-    async def pick(self) -> tuple[MailboxClient, list[str]]:
+    async def pick(self, *, private: bool = False) -> tuple[MailboxClient, list[str]]:
+        candidates = self.healthy()
+        if private:
+            # A custom name must land where the address is password-held. Maildrop
+            # hands out public mailboxes, so a chosen name there could collide
+            # with an inbox someone else already reads.
+            held = [client for client in candidates if client.spec.kind != "maildrop"]
+            candidates = held or candidates
         errors: list[ProviderError] = []
-        for client in self.healthy():
+        for client in candidates:
             try:
                 names = await client.domains()
             except ProviderError as exc:
@@ -598,6 +838,49 @@ class ProviderPool:
             errors.append(ProviderError(f"{client.spec.label} has no active domain", code="unavailable"))
         # The first provider is the preferred one: its error explains the failure best.
         raise errors[0] if errors else ProviderError("No mail provider is available", code="unavailable")
+
+    async def health(self, *, timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Probe every provider at once, for the admin console.
+
+        Each row carries what an operator needs to pick a provider: whether it
+        answers, the domains it hands out, how slow it was and any cooldown left
+        from an earlier failure.
+        """
+
+        async def probe(key: str) -> dict[str, Any]:
+            client = self._clients[key]
+            started = time.monotonic()
+            row: dict[str, Any] = {
+                "key": key,
+                "label": client.spec.label,
+                "up": False,
+                "domains": [],
+                "ms": 0,
+                "code": "",
+            }
+            try:
+                names = await asyncio.wait_for(client.probe(), timeout=timeout)
+            except TimeoutError:
+                row["code"] = "timeout"
+                self.mark_down(key)
+            except ProviderError as exc:
+                row["code"] = exc.code or "error"
+                if exc.retryable:
+                    self.cool_down(key, exc)
+            except Exception:
+                row["code"] = "error"
+            else:
+                if names:
+                    row["up"] = True
+                    row["domains"] = list(names)
+                    self.mark_up(key)
+                else:
+                    row["code"] = "no_domain"
+            row["ms"] = int((time.monotonic() - started) * 1000)
+            row["cooling"] = max(0, int(self._down_until.get(key, 0) - time.monotonic()))
+            return row
+
+        return list(await asyncio.gather(*(probe(key) for key in self._order)))
 
     async def close(self) -> None:
         for client in self._clients.values():
