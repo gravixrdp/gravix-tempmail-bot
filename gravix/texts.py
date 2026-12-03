@@ -182,7 +182,7 @@ def created_text(box: dict[str, Any]) -> str:
             d.mono(box["address"]),
             d.stat_row(
                 (
-                    (d.glyph("live"), box["provider"]),
+                    (d.glyph("live"), "active"),
                     (d.glyph("clock"), format_time(box["created_at"])),
                 )
             ),
@@ -195,7 +195,7 @@ def created_text(box: dict[str, Any]) -> str:
 def mailbox_card(box: dict[str, Any], unread: int, total: int, interval: int) -> str:
     return d.joined(
         (
-            f"{d.glyph('inbox')} {d.label('Inbox')} {d.SEP} {d.MUTED[0]}{d.esc(box['provider'])}{d.MUTED[1]}",
+            f"{d.glyph('inbox')} {d.label('Inbox')} {d.SEP} {d.MUTED[0]}{_status_dot(True)} live{d.MUTED[1]}",
             d.rule(),
             d.mono(box["address"]),
             d.stat_row(
@@ -218,7 +218,7 @@ def domain_prompt(domains: Sequence[str]) -> str:
             f"{d.glyph('bolt')} {d.label('Pick a domain')}",
             d.rule(),
             "\n".join(d.bullet(d.mono(name)) for name in domains),
-            d.footer("Born from the fastest provider available right now."),
+            d.footer("The fastest domains available right now."),
         )
     )
 
@@ -333,7 +333,7 @@ def new_mail_alert(box: dict[str, Any], item: MessageSummary) -> str:
     intro = truncate(item.intro, 140) if item.intro else "Open it to read the full message."
     return d.joined(
         (
-            f"{d.glyph('live')} {d.label('New mail')} {d.SEP} {d.MUTED[0]}{d.esc(box['provider'])}{d.MUTED[1]}",
+            f"{d.glyph('live')} {d.label('New mail')}",
             d.rule(),
             f"<b>{d.esc(truncate(item.subject or '(no subject)', 70))}</b>\n{d.MUTED[0]}{d.esc(sender)}{d.MUTED[1]}",
             d.quote(d.esc(intro)),
@@ -354,8 +354,8 @@ def burst_alert(box: dict[str, Any], count: int) -> str:
 
 
 ERROR_COPY = {
-    "unavailable": ("Providers are asleep", "The mail provider did not answer. Try again in a few seconds."),
-    "rate_limit": ("Too many requests", "The provider is throttling us. Give it a moment, then retry."),
+    "unavailable": ("Mail is offline", "The mail service did not answer. Try again in a few seconds."),
+    "rate_limit": ("Too many requests", "Mail is coming in too fast right now. Give it a moment, then retry."),
     "limit": (
         "Inbox limit reached",
         "Delete an inbox you no longer need, invite a friend for +1 slot, or ask the admin for premium.",
@@ -364,8 +364,8 @@ ERROR_COPY = {
     "conflict": ("Name already taken", "Somebody grabbed that address. Try another one."),
     "domain": ("Domain not available", "Pick one from the list the bot showed you."),
     "auth": ("Inbox expired", "This address can no longer be opened. Create a fresh one."),
-    "not_found": ("Not found", "That message is gone from the provider."),
-    "too_large": ("Attachment too big", "Files over 3 MB stay on the provider."),
+    "not_found": ("Not found", "That message is no longer in this inbox."),
+    "too_large": ("Attachment too big", "Files over 3 MB cannot be downloaded here."),
 }
 
 
@@ -544,7 +544,7 @@ def design_gallery() -> list[tuple[str, str]]:
     """Every screen state, for the admin ``/design`` review route."""
     sample_box = {
         "address": "quiet.harbor472@euploading.com",
-        "provider": "mail.tm",
+        "provider": "gravix",
         "created_at": "2026-11-29T10:12:00+00:00",
         "last_checked": "2026-11-29T10:14:00+00:00",
     }
